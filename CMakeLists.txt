@@ -22,7 +22,6 @@ include(CMakeDependentOption)
 include(FetchContent)
 
 ##### Options
-option(CAPUSY_USE_MIMALLOC "Replace default allocator with mimalloc" ON)
 option(CAPUSY_USE_INTERPROCEDURAL_OPTIMIZATION "Enable FLTO/LTCG" ON)
 cmake_dependent_option(CAPUSY_USE_STATIC_MSVCRT
     "Use the static release/debug MSVCRT - or set the flag yourself before including the project" ON
@@ -40,18 +39,12 @@ endmacro()
 
 set_tracked_cache_version(CAPUSY_USYLIBPP_VERSION "main" "usylibpp git tag/branch")
 set_tracked_cache_version(CAPUSY_GLAZE_VERSION "v9.1.0" "glaze git tag")
-set_tracked_cache_version(CAPUSY_MIMALLOC_VERSION "v3.7.1" "Version (git tag/branch) to use for mimalloc")
-set_tracked_cache_version(CAPUSY_SQLITE_VERSION "3540100" "SQLite amalgamation release")
 
 # Status Reports
 if(WIN32)
     message(STATUS "[${PROJECT_NAME}] Using static MSVCRT: ${CAPUSY_USE_STATIC_MSVCRT} (CAPUSY_USE_STATIC_MSVCRT)")
 endif()
 message(STATUS "[${PROJECT_NAME}] Using interprocedural optimization: ${CAPUSY_USE_INTERPROCEDURAL_OPTIMIZATION} (CAPUSY_USE_INTERPROCEDURAL_OPTIMIZATION)")
-message(STATUS "[${PROJECT_NAME}] Using mimalloc: ${CAPUSY_USE_MIMALLOC} (CAPUSY_USE_MIMALLOC)")
-if(CAPUSY_USE_MIMALLOC)
-    message(STATUS "[${PROJECT_NAME}] Using mimalloc version: ${CAPUSY_MIMALLOC_VERSION} (CAPUSY_MIMALLOC_VERSION)")
-endif()
 
 if(CAPUSY_USE_STATIC_MSVCRT)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -77,6 +70,8 @@ set(USYLIBPP_ENABLE_UI ON CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_WINTOAST OFF CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_VOIDTOOLS_EVERYTHING OFF CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_VOIDTOOLS_EVERYTHING3 OFF CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_SQLITE ON CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_MIMALLOC ON CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     usylibpp
@@ -94,24 +89,7 @@ FetchContent_Declare(
     EXCLUDE_FROM_ALL
     SYSTEM
 )
-FetchContent_Declare(
-    sqlite3
-    URL "https://sqlite.org/2026/sqlite-amalgamation-${CAPUSY_SQLITE_VERSION}.zip"
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(usylibpp glaze sqlite3)
-
-add_library(capusy_sqlite3 STATIC "${sqlite3_SOURCE_DIR}/sqlite3.c")
-set_target_properties(capusy_sqlite3 PROPERTIES CXX_SCAN_FOR_MODULES OFF)
-target_include_directories(capusy_sqlite3 SYSTEM PUBLIC "${sqlite3_SOURCE_DIR}")
-target_compile_definitions(capusy_sqlite3 PRIVATE
-    SQLITE_THREADSAFE=1
-    SQLITE_DEFAULT_WAL_SYNCHRONOUS=1
-    SQLITE_DQS=0
-)
-if(MSVC)
-    target_compile_options(capusy_sqlite3 PRIVATE /W0)
-endif()
+FetchContent_MakeAvailable(usylibpp glaze)
 
 ##### Common compile settings
 foreach(_part IN ITEMS MAJOR MINOR PATCH TWEAK)
@@ -160,41 +138,6 @@ if(MSVC)
     )
 endif()
 
-# mimalloc Configuration (static CRT override is only supported in non-Debug builds on MSVC)
-if(CAPUSY_USE_MIMALLOC AND NOT (MSVC AND CMAKE_BUILD_TYPE STREQUAL "Debug"))
-    target_compile_definitions(capusy_common INTERFACE
-        CAPUSY_USE_MIMALLOC
-    )
-
-    if(WIN32)
-        if(NOT CMAKE_MSVC_RUNTIME_LIBRARY OR CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
-            message(WARNING "[${PROJECT_NAME}] mimalloc static overloading on Windows requires the static CRT runtime (/MT). Currently CMAKE_MSVC_RUNTIME_LIBRARY is '${CMAKE_MSVC_RUNTIME_LIBRARY}'.")
-        endif()
-    endif()
-
-    set(MI_OVERRIDE ON CACHE BOOL "" FORCE)
-    set(MI_BUILD_OBJECT ON CACHE BOOL "" FORCE)
-    set(MI_BUILD_STATIC OFF CACHE BOOL "" FORCE)
-    set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
-    set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-
-    FetchContent_Declare(
-        mimalloc
-        GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
-        GIT_TAG "${CAPUSY_MIMALLOC_VERSION}"
-        EXCLUDE_FROM_ALL
-        SYSTEM
-    )
-    FetchContent_MakeAvailable(mimalloc)
-
-    target_link_libraries(capusy_common INTERFACE
-        mimalloc-obj
-    )
-    target_sources(capusy_common INTERFACE
-        $<TARGET_OBJECTS:mimalloc-obj>
-    )
-endif()
-
 ##### capusy.exe
 add_executable(capusy WIN32
     src/main.cpp
@@ -204,7 +147,6 @@ add_executable(capusy WIN32
 set_target_properties(capusy PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_link_libraries(capusy PRIVATE
     capusy_common
-    capusy_sqlite3
     d2d1 dwrite d3d11 dxgi dxguid dcomp dwmapi windowscodecs
     mfplat mfreadwrite mfuuid mf
     runtimeobject

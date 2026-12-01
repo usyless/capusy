@@ -12,7 +12,7 @@
 
 #include "resource.h"
 
-#if defined(CAPUSY_USE_MIMALLOC) && __has_include(<mimalloc.h>)
+#if defined(USYLIBPP_ENABLE_MIMALLOC) && __has_include(<mimalloc.h>)
 #include <mimalloc.h>
 #define CAPUSY_HAS_MIMALLOC_HEADER 1
 #endif
