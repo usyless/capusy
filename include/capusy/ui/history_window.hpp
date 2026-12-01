@@ -1,6 +1,7 @@
 #pragma once
 
 #include "canvas.hpp"
+#include "direct_manipulation.hpp"
 #include "preview_math.hpp"
 #include "shared.hpp"
 #include "textfield.hpp"
@@ -32,6 +33,7 @@ public:
     HistoryWindow& operator=(HistoryWindow&&) = delete;
     ~HistoryWindow() {
         async_drops_.clear();
+        direct_manip_.shutdown();
         video_.shutdown();
         target_.release();
         if (hwnd_) DestroyWindow(hwnd_);
@@ -282,6 +284,8 @@ private:
             SetWindowPlacement(hwnd_, &wp);
         }
         icons_.apply(hwnd_, inst_, 101);
+        direct_manip_.set_on_activity([this] { start_anim(); });
+        direct_manip_.init(hwnd_, {.pan_x = false, .pan_y = true, .inertia = true});
         return true;
     }
 
@@ -853,6 +857,7 @@ private:
 
     void ensure_row_visible(int idx) {
         if (idx < 0) return;
+        direct_manip_.stop();
         const double hdr_h = static_cast<double>(header_layout(target_.size().width).height);
         const double list_h = std::max(1.0, static_cast<double>(target_.size().height) - hdr_h - SIDEBAR_TOP_H);
         const double top = 6.0 + (static_cast<double>(idx) * (ROW_H + ROW_GAP));
@@ -921,19 +926,32 @@ private:
         if (!found) full_dirty = true;
     }
 
-    bool step_anim() noexcept {
+    bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
         last_anim_ = now;
 
         bool moving = hover_.step(dt);
         if (tooltip_.step(dt)) moving = true;
+        const DirectManipulationDelta dm = direct_manip_.update();
+        if (dm.dy != 0.0f) {
+            const auto s = static_cast<double>(target_.scale());
+            const double ms = max_scroll();
+            const double next = std::clamp(scroll_ + (static_cast<double>(dm.dy) / s), 0.0, ms);
+            const bool hit_bound = (next == scroll_) && ((dm.dy < 0.0f && scroll_ <= 0.0) || (dm.dy > 0.0f && scroll_ >= ms));
+            scroll_ = next;
+            target_scroll_ = next;
+            if (hit_bound && direct_manip_.in_inertia()) {
+                direct_manip_.stop();
+            }
+        }
+        if (direct_manip_.active()) moving = true;
         const double d = target_scroll_ - scroll_;
-        if (std::abs(d) < 0.5) {
+        if (std::abs(d) < 0.1) {
             scroll_ = target_scroll_;
         } else {
             scroll_ += d * (1.0 - std::exp(-static_cast<double>(dt) * 22.0));
-            if (std::abs(target_scroll_ - scroll_) < 0.5) {
+            if (std::abs(target_scroll_ - scroll_) < 0.1) {
                 scroll_ = target_scroll_;
             } else {
                 moving = true;
@@ -952,7 +970,7 @@ private:
         const auto clear_r = wil::scope_exit([&] { rendering_ = false; });
 
         const double prev_scroll = scroll_;
-        if (dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.5) {
+        if (dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1) {
             full_dirty_ = true;
         }
 
@@ -1817,6 +1835,7 @@ private:
                 scrub_to_x(p.x);
                 return;
             case IdScrollbar: {
+                direct_manip_.stop();
                 dragging_scroll_ = true;
                 SetCapture(hwnd_);
                 scroll_drag_offset_ = p.y - scroll_thumb_.top;
@@ -2082,6 +2101,7 @@ private:
                     sync_caret_timer();
                 } else if (visible()) {
                     (void)target_.resize(LOWORD(lp), HIWORD(lp));
+                    direct_manip_.resize(LOWORD(lp), HIWORD(lp));
                     clamp_scroll();
                     full_dirty_ = true;
                     pending_dirty_.clear();
@@ -2190,11 +2210,33 @@ private:
                     }
                 }
                 return 0;
+            case DM_POINTERHITTEST:
+                if (direct_manip_.on_pointer_hit_test(wp, [this](POINT pt) {
+                        const float s = target_.scale();
+                        const D2D1_POINT_2F dip{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                        return max_scroll() > 0.0 && contains(list_rect_, dip);
+                    })) {
+                    dismiss_tooltip();
+                    return 0;
+                }
+                break;
             case WM_MOUSEWHEEL: {
+                POINT pt{};
+                if (!wheel_client_point(hwnd, lp, pt)) return 0;
+                const float s = target_.scale();
+                const D2D1_POINT_2F p{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                if (!contains(list_rect_, p) || max_scroll() <= 0.0) return 0;
                 dismiss_tooltip();
-                const double delta = static_cast<double>(GET_WHEEL_DELTA_WPARAM(wp)) / 120.0;
-                target_scroll_ = std::clamp(target_scroll_ - (delta * 96.0), 0.0, max_scroll());
-                start_anim();
+                direct_manip_.stop();
+                const int raw = GET_WHEEL_DELTA_WPARAM(wp);
+                const double step = (static_cast<double>(raw) / static_cast<double>(WHEEL_DELTA)) * 96.0;
+                if (std::abs(raw) < WHEEL_DELTA) {
+                    scroll_ = target_scroll_ = std::clamp(scroll_ - step, 0.0, max_scroll());
+                    invalidate();
+                } else {
+                    target_scroll_ = std::clamp(target_scroll_ - step, 0.0, max_scroll());
+                    start_anim();
+                }
                 return 0;
             }
             case WM_LBUTTONDOWN: dismiss_tooltip(); on_lbutton_down(lp); return 0;
@@ -2218,6 +2260,7 @@ private:
                 }
                 break;
             case WM_DESTROY:
+                direct_manip_.shutdown();
                 KillTimer(hwnd, TIMER_VIDEO);
                 KillTimer(hwnd, TIMER_DROP);
                 KillTimer(hwnd, TIMER_CARET);
@@ -2273,6 +2316,7 @@ private:
     std::optional<D2D1_RECT_F> last_tooltip_dirty_;
     double scroll_ = 0.0;
     double target_scroll_ = 0.0;
+    DirectManipulationScroller direct_manip_;
     D2D1_RECT_F list_rect_{};
     D2D1_RECT_F scroll_thumb_{};
     D2D1_RECT_F preview_rect_{};

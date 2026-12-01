@@ -1,6 +1,7 @@
 #pragma once
 
 #include "canvas.hpp"
+#include "direct_manipulation.hpp"
 #include "shared.hpp"
 #include "widgets.hpp"
 #include "window_lifecycle.hpp"
@@ -34,6 +35,7 @@ public:
     ~SettingsWindow() {
         stop_background_jobs();
         stop_recording_hotkey();
+        direct_manip_.shutdown();
         app_icon_.reset();
         target_.release();
         if (hwnd_) DestroyWindow(hwnd_);
@@ -237,6 +239,8 @@ private:
             SetWindowPlacement(hwnd_, &wp);
         }
         icons_.apply(hwnd_, inst_, 101);
+        direct_manip_.set_on_activity([this] { start_anim(); });
+        direct_manip_.init(hwnd_, {.pan_x = false, .pan_y = true, .inertia = true});
         return true;
     }
 
@@ -501,7 +505,7 @@ private:
         check(sw_auto_update_, IdToggleAutoUpdate);
     }
 
-    bool step_anim() noexcept {
+    bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
         const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
         last_anim_ = now;
@@ -529,12 +533,25 @@ private:
         if (sw_rec_desktop_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_rec_mic_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_auto_update_.step(dt, 22.0f, 0.004f)) moving = true;
+        const DirectManipulationDelta dm = direct_manip_.update();
+        if (dm.dy != 0.0f) {
+            const float s = target_.scale();
+            const float ms = max_scroll();
+            const float next = std::clamp(scroll_ + (dm.dy / s), 0.0f, ms);
+            const bool hit_bound = (next == scroll_) && ((dm.dy < 0.0f && scroll_ <= 0.0f) || (dm.dy > 0.0f && scroll_ >= ms));
+            scroll_ = next;
+            target_scroll_ = next;
+            if (hit_bound && direct_manip_.in_inertia()) {
+                direct_manip_.stop();
+            }
+        }
+        if (direct_manip_.active()) moving = true;
         const float d = target_scroll_ - scroll_;
-        if (std::abs(d) < 0.5f) {
+        if (std::abs(d) < 0.1f) {
             scroll_ = target_scroll_;
         } else {
             scroll_ += d * (1.0f - std::exp(-dt * 22.0f));
-            if (std::abs(target_scroll_ - scroll_) < 0.5f) {
+            if (std::abs(target_scroll_ - scroll_) < 0.1f) {
                 scroll_ = target_scroll_;
             } else {
                 moving = true;
@@ -662,7 +679,7 @@ private:
         const auto guard = wil::scope_exit([&] { rendering_ = false; });
 
         const float prev_scroll = scroll_;
-        if (dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.5f) {
+        if (dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1f) {
             full_dirty_ = true;
         }
 
@@ -2406,6 +2423,7 @@ private:
                 open_audio_drop_ = AudioDropdown::None;
                 tab_ = h->id - IdTab0;
                 tab_anim_.set(static_cast<float>(tab_), true);
+                direct_manip_.stop();
                 scroll_ = target_scroll_ = 0.0f;
                 if (tab_ == TAB_HOTKEYS) {
                     refresh_external_state(false);
@@ -2728,6 +2746,7 @@ private:
                 return;
             }
             case IdScrollbar:
+                direct_manip_.stop();
                 dragging_scroll_ = true;
                 SetCapture(hwnd_);
                 scroll_drag_offset_ = p.y - scroll_thumb_.top;
@@ -2817,6 +2836,7 @@ private:
                 minimized_ = (wp == SIZE_MINIMIZED);
                 if (!minimized_ && visible()) {
                     (void)target_.resize(LOWORD(lp), HIWORD(lp));
+                    direct_manip_.resize(LOWORD(lp), HIWORD(lp));
                     scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
                     full_dirty_ = true;
                     pending_dirty_.clear();
@@ -2854,12 +2874,35 @@ private:
                 }
                 return 0;
             }
+            case DM_POINTERHITTEST:
+                if (direct_manip_.on_pointer_hit_test(wp, [this](POINT pt) {
+                        const float s = target_.scale();
+                        const D2D1_POINT_2F dip{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                        return max_scroll() > 0.0f && contains(view_rect_, dip);
+                    })) {
+                    dismiss_tooltip();
+                    open_audio_drop_ = AudioDropdown::None;
+                    return 0;
+                }
+                break;
             case WM_MOUSEWHEEL: {
+                POINT pt{};
+                if (!wheel_client_point(hwnd, lp, pt)) return 0;
+                const float s = target_.scale();
+                const D2D1_POINT_2F p{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                if (!contains(view_rect_, p) || max_scroll() <= 0.0f) return 0;
                 dismiss_tooltip();
                 open_audio_drop_ = AudioDropdown::None;
-                const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / 120.0f;
-                target_scroll_ = std::clamp(target_scroll_ - (delta * 90.0f), 0.0f, max_scroll());
-                start_anim();
+                direct_manip_.stop();
+                const int raw = GET_WHEEL_DELTA_WPARAM(wp);
+                const float step = (static_cast<float>(raw) / static_cast<float>(WHEEL_DELTA)) * 90.0f;
+                if (std::abs(raw) < WHEEL_DELTA) {
+                    scroll_ = target_scroll_ = std::clamp(scroll_ - step, 0.0f, max_scroll());
+                    invalidate();
+                } else {
+                    target_scroll_ = std::clamp(target_scroll_ - step, 0.0f, max_scroll());
+                    start_anim();
+                }
                 return 0;
             }
             case WM_LBUTTONDOWN: dismiss_tooltip(); on_lbutton_down(lp); return 0;
@@ -2944,6 +2987,7 @@ private:
                 }
                 break;
             case WM_DESTROY:
+                direct_manip_.shutdown();
                 KillTimer(hwnd, TIMER_TOOLTIP);
                 return 0;
             case WM_APP_RECORDED_KEY:
@@ -3044,6 +3088,7 @@ private:
     std::optional<D2D1_RECT_F> last_tooltip_dirty_;
     float scroll_ = 0.0f;
     float target_scroll_ = 0.0f;
+    DirectManipulationScroller direct_manip_;
     float content_h_ = 0.0f;
     D2D1_RECT_F view_rect_{};
     D2D1_RECT_F scroll_thumb_{};

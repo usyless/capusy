@@ -1,6 +1,7 @@
 #pragma once
 
 #include "canvas.hpp"
+#include "direct_manipulation.hpp"
 #include "shared.hpp"
 #include "widgets.hpp"
 
@@ -2705,13 +2706,18 @@ private:
             case WM_MOUSEWHEEL: {
                 const bool tip_vis = dismiss_tooltip();
                 if (has_selection_ && tool_ != DrawTool::Select) {
-                    const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-                    if (delta > 0 && thick_idx_ + 1 < THICKNESSES.size()) {
-                        ++thick_idx_;
-                    } else if (delta < 0 && thick_idx_ > 0) {
-                        --thick_idx_;
+                    const int steps = thick_wheel_.push(GET_WHEEL_DELTA_WPARAM(wp));
+                    if (steps != 0) {
+                        const auto next = static_cast<size_t>(std::clamp(static_cast<int>(thick_idx_) + steps, 0, static_cast<int>(THICKNESSES.size()) - 1));
+                        if (next != thick_idx_) {
+                            thick_idx_ = next;
+                            render_all();
+                        } else if (tip_vis) {
+                            render_monitor(mw);
+                        }
+                    } else if (tip_vis) {
+                        render_monitor(mw);
                     }
-                    render_all();
                 } else if (tip_vis) {
                     render_monitor(mw);
                 }
@@ -2793,6 +2799,7 @@ private:
     wil::com_ptr<ID2D1Bitmap1> picker_hue_bmp_;
     float picker_sv_bmp_h_ = -1.0f;
     size_t thick_idx_ = 1;
+    WheelStepAccumulator thick_wheel_;
     std::vector<Annotation> annotations_;
     std::vector<Annotation> redo_stack_;
     std::optional<Annotation> active_annotation_;
