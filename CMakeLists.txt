@@ -38,7 +38,6 @@ macro(set_tracked_cache_version VAR_NAME DEFAULT_VAL DOCSTRING)
 endmacro()
 
 set_tracked_cache_version(CAPUSY_USYLIBPP_VERSION "main" "usylibpp git tag/branch")
-set_tracked_cache_version(CAPUSY_GLAZE_VERSION "v9.1.0" "glaze git tag")
 
 # Status Reports
 if(WIN32)
@@ -72,6 +71,7 @@ set(USYLIBPP_ENABLE_VOIDTOOLS_EVERYTHING OFF CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_VOIDTOOLS_EVERYTHING3 OFF CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_SQLITE ON CACHE BOOL "" FORCE)
 set(USYLIBPP_ENABLE_MIMALLOC ON CACHE BOOL "" FORCE)
+set(USYLIBPP_ENABLE_GLAZE ON CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     usylibpp
@@ -81,15 +81,7 @@ FetchContent_Declare(
     EXCLUDE_FROM_ALL
     SYSTEM
 )
-FetchContent_Declare(
-    glaze
-    GIT_REPOSITORY https://github.com/stephenberry/glaze.git
-    GIT_TAG "${CAPUSY_GLAZE_VERSION}"
-    GIT_SHALLOW TRUE
-    EXCLUDE_FROM_ALL
-    SYSTEM
-)
-FetchContent_MakeAvailable(usylibpp glaze)
+FetchContent_MakeAvailable(usylibpp)
 
 ##### Common compile settings
 foreach(_part IN ITEMS MAJOR MINOR PATCH TWEAK)
@@ -109,7 +101,7 @@ target_include_directories(capusy_common INTERFACE
     "${CAPUSY_GENERATED_DIR}"
 )
 target_include_directories(capusy_common SYSTEM INTERFACE "${PROJECT_SOURCE_DIR}/3rdparty")
-target_link_libraries(capusy_common INTERFACE usylibpp::usylibpp glaze::glaze version)
+target_link_libraries(capusy_common INTERFACE usylibpp::usylibpp version)
 target_compile_definitions(capusy_common INTERFACE
     WINVER=0x0A00
     _WIN32_WINNT=0x0A00
