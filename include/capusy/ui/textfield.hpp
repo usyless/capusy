@@ -74,6 +74,13 @@ public:
             case VK_END: move_end(shift); return false;
             case VK_BACK: return backspace(ctrl);
             case VK_DELETE: return del(ctrl);
+            case VK_INSERT:
+                if (shift && !ctrl && !alt) return paste_clipboard(hwnd);
+                if (ctrl && !shift && !alt) {
+                    if (has_selection()) set_clipboard_text(hwnd, selection());
+                    return false;
+                }
+                break;
             default: break;
         }
         if (ctrl && !alt) {
@@ -86,12 +93,7 @@ public:
                     if (!has_selection()) return false;
                     set_clipboard_text(hwnd, selection());
                     return replace_selection({});
-                case 'V': {
-                    std::wstring clip = clipboard_text(hwnd);
-                    std::erase_if(clip, [](wchar_t c) { return c == L'\r' || c == L'\n' || c == L'\t'; });
-                    if (clip.empty()) return false;
-                    return replace_selection(clip);
-                }
+                case 'V': return paste_clipboard(hwnd);
                 case 'Z': return shift ? redo() : undo();
                 case 'Y': if (!shift) return redo(); break;
                 default: break;
@@ -99,6 +101,14 @@ public:
         }
         handled = false;
         return false;
+    }
+
+    bool paste_clipboard(HWND hwnd) {
+        std::wstring clip = clipboard_text(hwnd);
+        std::erase_if(clip, [](wchar_t c) { return c == L'\r' || c == L'\n' || c == L'\t'; });
+        if (clip.empty()) return false;
+        break_undo_group();
+        return replace_selection(clip);
     }
 
     void draw(Canvas& cv, D2D1_RECT_F r, Font f, D2D1_COLOR_F col, D2D1_COLOR_F placeholder_col) {

@@ -1978,9 +1978,7 @@ private:
 
     void on_char(wchar_t ch) {
         if (!search_field_.focused) return;
-        if (ch < 0x20 || ch == 0x7F) return;
-        const std::wstring_view sv{&ch, 1};
-        if (search_field_.replace_selection(sv)) {
+        if (search_field_.on_char(ch)) {
             reset_caret_blink();
             schedule_search_update();
         }
