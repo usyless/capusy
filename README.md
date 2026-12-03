@@ -29,7 +29,7 @@ Designed to stay tiny in the system tray, `capusy` registers global hotkeys dire
 
 - **SQLite-Backed All-Time History**: Automatically tracks every screenshot and recording across your full all-time history with window title, process name, resolution, file size, duration, and timestamp.
 - **Instant Search, Filtering & Multi-Select**: Search captures by title, filename, or date, filter between **All**, **Images**, or **Videos**, and select multiple items for batch operations.
-- **Built-In Media Player**: Preview images and play back recorded videos directly inside the history window with seek controls, volume adjustment, and mute support.
+- **Built-In Media Player**: Preview images with smooth zoom and pan (`Ctrl+Wheel`, `+`/`-`, `0`, drag to pan) and play back recorded videos directly inside the history window with seek controls, volume adjustment, and mute support.
 - **One-Click Actions & Safe Deletion**: Copy to clipboard, open in the default viewer, reveal in Explorer, or move items to the Windows Recycle Bin directly from the preview bar.
 - **ShareX History Import**: Import your existing ShareX history (both SQLite and JSON formats) directly from Settings.
 
@@ -65,7 +65,8 @@ Designed to stay tiny in the system tray, `capusy` registers global hotkeys dire
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>4</kbd> | Full-Screen Recording — Start / Stop (customizable in Settings) |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | Screen Color Picker (customizable in Settings) |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>H</kbd> | Open Screenshot & Recording History (customizable in Settings) |
-| <kbd>Esc</kbd> | Cancel active region selection or close overlay |
+| <kbd>Ctrl</kbd> + **Wheel** / <kbd>+</kbd> / <kbd>-</kbd> / <kbd>0</kbd> | Smoothly zoom image previews in History (100%–800%), drag to pan, or reset zoom |
+| <kbd>Esc</kbd> | Cancel active region selection, reset image preview zoom, or close overlay |
 | **Right-Click Tray Icon** | Open Win32 context menu (Full-Screen, Region, Full-Screen Record, Region Record, Color Picker, History, Settings, Check for Updates, Quit) |
 
 ---
