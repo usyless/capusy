@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace capusy::ui {
@@ -239,26 +240,45 @@ public:
         mode_ = mode;
 
         // 1. Ensure shared D3D11 device is warm so WGC reuses it directly, then snapshot foreground window,
-        //    instant freezeframe & Z-ordered snap targets BEFORE creating any overlay windows!
+        //    optional freezeframe & Z-ordered snap targets BEFORE creating any overlay windows!
         if (!sh_.gfx.ensure_device(nullptr)) {
             return false;
         }
         const bool need_snaps = (mode_ == OverlayMode::Screenshot || mode_ == OverlayMode::RecordRegion);
+        const bool freeze_frame = (mode_ == OverlayMode::Screenshot || mode_ == OverlayMode::ColorPicker) ||
+                                  sh_.settings.record_freeze_frame;
         foreground_info_ = (mode_ == OverlayMode::ColorPicker) ? WindowInfo{} : foreground_window_info();
-        const bool snap_cursor = (mode_ == OverlayMode::Screenshot) ? include_cursor : false;
-        auto cap = capture_virtual_screen(snap_cursor, sh_.gfx.d3d());
-        if (!cap || cap->monitors.empty()) {
-            if (sh_.on_visibility_changed) sh_.on_visibility_changed();
-            return false;
+        std::vector<MonitorInfo> cap_monitors;
+        if (freeze_frame) {
+            const bool snap_cursor = (mode_ == OverlayMode::Screenshot) ? include_cursor : false;
+            auto cap = capture_virtual_screen(snap_cursor, sh_.gfx.d3d());
+            if (!cap || cap->monitors.empty()) {
+                if (sh_.on_visibility_changed) sh_.on_visibility_changed();
+                return false;
+            }
+            if (mode_ == OverlayMode::RecordMonitor) {
+                std::ranges::sort(cap->monitors, [](const MonitorInfo& a, const MonitorInfo& b) noexcept {
+                    if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+                    return a.rect.top < b.rect.top;
+                });
+            }
+            cap_monitors = cap->monitors;
+            capture_ = std::move(*cap);
+        } else {
+            cap_monitors = enumerate_monitors();
+            if (cap_monitors.empty()) {
+                if (sh_.on_visibility_changed) sh_.on_visibility_changed();
+                return false;
+            }
+            if (mode_ == OverlayMode::RecordMonitor) {
+                std::ranges::sort(cap_monitors, [](const MonitorInfo& a, const MonitorInfo& b) noexcept {
+                    if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+                    return a.rect.top < b.rect.top;
+                });
+            }
+            capture_.reset();
         }
-        if (mode_ == OverlayMode::RecordMonitor) {
-            std::ranges::sort(cap->monitors, [](const MonitorInfo& a, const MonitorInfo& b) noexcept {
-                if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
-                return a.rect.top < b.rect.top;
-            });
-        }
-        snaps_ = need_snaps ? enumerate_snap_targets(cap->monitors) : SnapTargets{};
-        capture_ = std::move(*cap);
+        snaps_ = need_snaps ? enumerate_snap_targets(cap_monitors) : SnapTargets{};
         ensure_stroke_style();
 
         // Register window class once
@@ -316,16 +336,11 @@ public:
         POINT cur{};
         GetCursorPos(&cur);
         cursor_vpt_ = cur;
-        hovered_monitor_idx_ = monitor_index_at(cur);
+        hovered_monitor_idx_ = monitor_index_at(cap_monitors, cur);
         hover_snap_ = (need_snaps && is_snap_active()) ? hit_snap_rect(snaps_, cur) : std::nullopt;
 
         // 2. Create one native-DPI overlay HWND per physical monitor!
         HWND primary_or_cursor_hwnd = nullptr;
-        if (!capture_) {
-            cancel();
-            return false;
-        }
-        const auto& cap_monitors = capture_->monitors;
         monitors_.reserve(cap_monitors.size());
         for (const MonitorInfo& mi : cap_monitors) {
             const int mw = mi.rect.right - mi.rect.left;
@@ -352,8 +367,8 @@ public:
                 cancel();
                 return false;
             }
-            // Upload this monitor's slice of the frozen virtual capture as a native D2D bitmap!
-            if (!upload_monitor_slice(mw_ref)) {
+            // Upload this monitor's slice of the frozen virtual capture as a native D2D bitmap when freeze-framing!
+            if (capture_ && !upload_monitor_slice(mw_ref)) {
                 cancel();
                 return false;
             }
@@ -712,6 +727,7 @@ private:
     }
 
     [[nodiscard]] bool should_show_loupe(const MonitorWindow& mw) const noexcept {
+        if (!capture_) return false;
         if (!rect_contains_pt(mw.info.rect, cursor_vpt_)) return false;
         if (mode_ == OverlayMode::ColorPicker) return true;
         if (mode_ == OverlayMode::Screenshot && annotation_dropper_active_ &&
@@ -2090,10 +2106,9 @@ private:
         render_all();
     }
 
-    [[nodiscard]] size_t monitor_index_at(POINT vpt) const noexcept {
-        if (!capture_) return 0;
-        for (size_t i = 0; i < capture_->monitors.size(); ++i) {
-            if (rect_contains_pt(capture_->monitors[i].rect, vpt)) return i;
+    [[nodiscard]] static size_t monitor_index_at(std::span<const MonitorInfo> mons, POINT vpt) noexcept {
+        for (size_t i = 0; i < mons.size(); ++i) {
+            if (rect_contains_pt(mons[i].rect, vpt)) return i;
         }
         return 0;
     }

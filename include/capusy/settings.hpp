@@ -62,6 +62,7 @@ struct Settings {
     uint32_t record_gif_colors = 256;          // 64, 128, 256 palette colors
     bool record_gif_dither = false;            // Error-diffusion dithering for GIF
     bool record_cursor = true;
+    bool record_freeze_frame = false;          // Freeze screen while selecting a recording region or monitor
     bool record_desktop_audio = true;
     bool record_mic_audio = false;
     std::string record_desktop_device_id; // Empty = Windows default output device
