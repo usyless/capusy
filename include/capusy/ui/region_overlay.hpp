@@ -1723,7 +1723,7 @@ private:
         }
     }
 
-    void draw_color_loupe(MonitorWindow& mw, Canvas& cv, bool draw_reticle = true) const noexcept {
+    void draw_color_loupe(MonitorWindow& mw, Canvas& cv, bool draw_reticle = true) const {
         const D2D1_SIZE_F sz = mw.target.size();
         const float inv_s = 1.0f / mw.target.scale();
         const float cx = (static_cast<float>(cursor_vpt_.x) - static_cast<float>(mw.info.rect.left)) * inv_s;

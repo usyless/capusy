@@ -141,6 +141,7 @@ public:
 
     void clear_caches() noexcept {
         width_cache_.clear();
+        single_line_cache_.clear();
         wrapped_cache_.clear();
     }
 
@@ -158,6 +159,51 @@ public:
         if (width_cache_.size() > 1024) width_cache_.clear();
         width_cache_.emplace(key, m.widthIncludingTrailingWhitespace);
         return m.widthIncludingTrailingWhitespace;
+    }
+
+    struct SingleLineEntry {
+        std::wstring text;
+        Font font = Font::Body;
+        float width = 0.0f;
+        float height = 0.0f;
+        Align align = Align::Left;
+        wil::com_ptr<IDWriteTextLayout> layout;
+    };
+
+    /// Returns a cached single-line DirectWrite layout for `(s, f, w, h)` with the font's trimming/metrics.
+    [[nodiscard]] SingleLineEntry* single_line(std::wstring_view s, Font f, float w, float h) {
+        if (s.empty() || !dw_ || w <= 0.0f || h <= 0.0f) return nullptr;
+        // Quantize layout box to 0.25 DIP so sub-pixel scroll jitter does not defeat the cache.
+        const float qw = std::max(0.25f, std::round(w * 4.0f) * 0.25f);
+        const float qh = std::max(0.25f, std::round(h * 4.0f) * 0.25f);
+        const auto wbits = std::bit_cast<uint32_t>(qw);
+        const auto hbits = std::bit_cast<uint32_t>(qh);
+        const uint64_t key = rapidhash(s.data(), s.size() * sizeof(wchar_t)) ^
+                             (static_cast<uint64_t>(f) * 0x9e3779b97f4a7c15ull) ^
+                             (static_cast<uint64_t>(wbits) * 0xbf58476d1ce4e5b9ull) ^
+                             (static_cast<uint64_t>(hbits) * 0x94d049bb133111ebull);
+        if (const auto it = single_line_cache_.find(key); it != single_line_cache_.end()) {
+            SingleLineEntry& e = it->second;
+            if (e.text == s && e.font == f && e.width == qw && e.height == qh) return &e;
+        }
+        IDWriteTextFormat* fmt = get(f);
+        if (!fmt) return nullptr;
+        wil::com_ptr<IDWriteTextLayout> layout;
+        if (FAILED(dw_->CreateTextLayout(s.data(), static_cast<UINT32>(s.size()), fmt, qw, qh, &layout))) {
+            return nullptr;
+        }
+        layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (single_line_cache_.size() >= 1024) single_line_cache_.clear();
+        auto [it, inserted] = single_line_cache_.insert_or_assign(
+            key, SingleLineEntry{
+                     .text = std::wstring{s},
+                     .font = f,
+                     .width = qw,
+                     .height = qh,
+                     .align = Align::Left,
+                     .layout = std::move(layout),
+                 });
+        return &it->second;
     }
 
     struct WrappedEntry {
@@ -243,6 +289,7 @@ private:
     IDWriteFactory3* dw_ = nullptr;
     std::array<wil::com_ptr<IDWriteTextFormat>, static_cast<size_t>(Font::Count)> formats_;
     std::unordered_map<uint64_t, float> width_cache_;
+    std::unordered_map<uint64_t, SingleLineEntry> single_line_cache_;
     std::unordered_map<uint64_t, WrappedEntry> wrapped_cache_;
 };
 
@@ -390,11 +437,15 @@ public:
         fill(D2D1::RectF(left, snap(y0), left + thick, snap(y1)), c);
     }
 
-    void text(std::wstring_view s, D2D1_RECT_F r, Font f, D2D1_COLOR_F c, Align a = Align::Left) noexcept {
+    void text(std::wstring_view s, D2D1_RECT_F r, Font f, D2D1_COLOR_F c, Align a = Align::Left) {
         if (s.empty() || !intersects_clip(r, 1.0f)) return;
-        IDWriteTextFormat* fmt = fonts_.get(f);
-        fmt->SetTextAlignment(text_alignment(a));
-        dc_->DrawText(s.data(), static_cast<UINT32>(s.size()), fmt, r, brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        Fonts::SingleLineEntry* e = fonts_.single_line(s, f, width(r), height(r));
+        if (!e || !e->layout) return;
+        if (e->align != a) {
+            e->layout->SetTextAlignment(text_alignment(a));
+            e->align = a;
+        }
+        dc_->DrawTextLayout(D2D1::Point2F(r.left, r.top), e->layout.get(), brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
     void text_wrap(std::wstring_view s, D2D1_RECT_F r, Font f, D2D1_COLOR_F c, Align a = Align::Left) {
@@ -413,7 +464,7 @@ public:
         dc_->DrawTextLayout(D2D1::Point2F(r.left, r.top), e->layout.get(), brush(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 
-    void icon(wchar_t g, D2D1_RECT_F r, D2D1_COLOR_F c, Font f = Font::Icon) noexcept {
+    void icon(wchar_t g, D2D1_RECT_F r, D2D1_COLOR_F c, Font f = Font::Icon) {
         const std::array<wchar_t, 2> s = {g, 0};
         text(std::wstring_view{s.data(), 1}, r, f, c, Align::Center);
     }
@@ -464,11 +515,12 @@ public:
         if (alpha <= 0.002f) return;
         const D2D1_RECT_F bounds = D2D1::RectF(r.left - (spread * 0.6f), r.top - (spread * 0.2f), r.right + (spread * 0.6f), r.bottom + spread);
         if (!intersects_clip(bounds, 1.0f)) return;
-        constexpr int steps = 5;
+        const int steps = spread <= 6.0f ? 3 : 4;
         for (int i = steps; i >= 1; --i) {
-            const float t = static_cast<float>(i) / steps;
+            const float t = static_cast<float>(i) / static_cast<float>(steps);
             const float g = spread * t;
-            fill_round(D2D1::RectF(r.left - (g * 0.6f), r.top - (g * 0.2f), r.right + (g * 0.6f), r.bottom + g), radius + g, hex(0x000000, alpha / steps * (1.2f - t)));
+            fill_round(D2D1::RectF(r.left - (g * 0.6f), r.top - (g * 0.2f), r.right + (g * 0.6f), r.bottom + g), radius + g,
+                       hex(0x000000, alpha / static_cast<float>(steps) * (1.2f - t)));
         }
     }
 

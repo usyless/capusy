@@ -1440,15 +1440,25 @@ private:
         const int last = std::min(total_count_ - 1, static_cast<int>(std::ceil((scroll_ + static_cast<double>(height(list_r))) / step)));
         const UINT thumb_px = static_cast<UINT>(std::lround(112.0f * target_.scale()));
 
+        vis_rows_.clear();
         for (int i = first; i <= last; ++i) {
             const float ry = list_r.top + 6.0f + static_cast<float>((static_cast<double>(i) * step) - scroll_);
             const D2D1_RECT_F rr = rect(list_r.left + 8.0f, ry, width(list_r) - 20.0f, ROW_H);
             if (cv.has_dirty_clip() && !cv.intersects_clip(rr, 4.0f)) continue;
+            vis_rows_.push_back(i);
+        }
+
+        const auto row_rect_at = [&](int i) noexcept {
+            const float ry = list_r.top + 6.0f + static_cast<float>((static_cast<double>(i) * step) - scroll_);
+            return rect(list_r.left + 8.0f, ry, width(list_r) - 20.0f, ROW_H);
+        };
+
+        // Pass 1: row backgrounds, selection borders, thumbnail box fills, and row hit regions
+        for (const int i : vis_rows_) {
             const RowItem* item = row_at(i);
             if (!item) continue;
-            const CaptureEntry& e = item->entry;
-            const RowCache& rc = item->cache;
-            const bool sel = selection_.contains(e.id);
+            const D2D1_RECT_F rr = row_rect_at(i);
+            const bool sel = selection_.contains(item->entry.id);
             const bool active = (i == selection_.focus);
             const float ha = hover_.alpha(IdRow, i);
 
@@ -1460,32 +1470,58 @@ private:
                 const bool active_multi = active && sel_n > 1;
                 cv.stroke_round(rr, 10.0f, with_alpha(cv.theme().primary, active_multi ? 0.95f : 0.75f), active_multi ? 1.5f : 1.2f);
             }
-
-            // Thumbnail box
             const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
             cv.fill_round(tr, 7.0f, cv.theme().surface_lowest);
-            const auto tid = static_cast<uint64_t>(e.id);
+            cv.hit(rr, IdRow, i);
+        }
+
+        // Pass 2: loaded thumbnails (and queue missing ones)
+        for (const int i : vis_rows_) {
+            const RowItem* item = row_at(i);
+            if (!item) continue;
+            const D2D1_RECT_F rr = row_rect_at(i);
+            const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
+            const auto tid = static_cast<uint64_t>(item->entry.id);
             if (ID2D1Bitmap1* bmp = sh_.thumbs.get(tid)) {
                 cv.fill_bitmap_round(bmp, tr, 7.0f, ThumbFit::Crop);
             } else {
-                sh_.thumbs.request(tid, rc.wpath, thumb_px);
+                sh_.thumbs.request(tid, item->cache.wpath, thumb_px);
+            }
+        }
+
+        // Pass 3: format badge backgrounds
+        for (const int i : vis_rows_) {
+            const RowItem* item = row_at(i);
+            if (!item || item->cache.format.empty()) continue;
+            const D2D1_RECT_F rr = row_rect_at(i);
+            const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
+            const float bw = std::max(30.0f, cv.measure(item->cache.format, Font::Label) + 8.0f);
+            const D2D1_RECT_F vb = rect(tr.right - bw - 3.0f, tr.bottom - 18.0f, bw, 15.0f);
+            cv.fill_round(vb, 4.0f, with_alpha(cv.theme().surface_lowest, 0.85f));
+        }
+
+        // Pass 4: all icons and text (zero allocations per frame once page row is cached)
+        for (const int i : vis_rows_) {
+            const RowItem* item = row_at(i);
+            if (!item) continue;
+            const CaptureEntry& e = item->entry;
+            const RowCache& rc = item->cache;
+            const bool sel = selection_.contains(e.id);
+            const D2D1_RECT_F rr = row_rect_at(i);
+            const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
+            if (!sh_.thumbs.get(static_cast<uint64_t>(e.id))) {
                 cv.icon(e.kind == CaptureKind::Video ? glyph::video : glyph::photo, tr, cv.theme().outline, Font::Icon);
             }
             if (!rc.format.empty()) {
                 const float bw = std::max(30.0f, cv.measure(rc.format, Font::Label) + 8.0f);
                 const D2D1_RECT_F vb = rect(tr.right - bw - 3.0f, tr.bottom - 18.0f, bw, 15.0f);
-                cv.fill_round(vb, 4.0f, with_alpha(cv.theme().surface_lowest, 0.85f));
                 cv.text(rc.format, vb, Font::Label, e.kind == CaptureKind::Video ? cv.theme().amber : cv.theme().on_surface_variant, Align::Center);
             }
-
-            // Text info (zero allocations per frame once page row is cached)
             const float tx = tr.right + 10.0f;
             const float tw = std::max(40.0f, rr.right - tx - 8.0f);
             cv.text(rc.title_line, rect(tx, rr.top + 10.0f, tw, 20.0f), Font::SmallSemi, sel ? cv.theme().on_primary_container : cv.theme().on_surface);
             cv.text(rc.line2, rect(tx, rr.top + 32.0f, tw, 17.0f), Font::Caption, cv.theme().on_surface_variant);
             cv.text(rc.ts, rect(tx, rr.top + 51.0f, tw, 17.0f), Font::Caption, cv.theme().outline);
-
-            cv.hit(rr, IdRow, i);
         }
         cv.pop_clip();
 
@@ -2530,6 +2566,7 @@ private:
 
     std::vector<Hit> hits_;
     std::vector<Hit> scratch_hits_;
+    std::vector<int> vis_rows_;
     HoverTracker hover_;
     int raw_hover_id_ = IdNone;
     int raw_hover_index_ = 0;
