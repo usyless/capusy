@@ -284,6 +284,21 @@ static void test_capture_paths_and_formats() {
     const fs::path long_path = make_capture_path_for_time(fs::path{L"C:\\Caps"}, L".png", dt, 5, false, long_exe);
     CHECK(long_path.filename().wstring() == std::wstring(63, L'A') + L"_2026-04-07_09-05-03_042_5.png");
 
+    // Recording process-name matching and post-recording prefix application
+    CHECK(same_process_name("Code.exe", "Code.exe"));
+    CHECK(same_process_name("Code.exe", "code.EXE"));
+    CHECK(!same_process_name("Code.exe", "chrome.exe"));
+    CHECK(!same_process_name("", ""));
+    CHECK(!same_process_name("Code.exe", ""));
+
+    const fs::path rec_path = fs::path{L"C:\\Caps"} / L"2026-04" / L"capusy_2026-04-07_09-05-03_042_6.mp4";
+    CHECK(apply_capture_prefix(rec_path, L"Code.exe") ==
+          fs::path{L"C:\\Caps"} / L"2026-04" / L"Code_2026-04-07_09-05-03_042_6.mp4");
+    CHECK(apply_capture_prefix(rec_path, L"") == rec_path);
+    CHECK(apply_capture_prefix(rec_path, L"capusy.exe") == rec_path);
+    const fs::path custom_path = fs::path{L"C:\\Caps"} / L"other_2026-04-07_09-05-03_042_6.mp4";
+    CHECK(apply_capture_prefix(custom_path, L"Code.exe") == custom_path);
+
     CHECK(resolve_active_capture_dir_for_time(fs::path{L"C:\\Caps"}, dt, true) == fs::path{L"C:\\Caps"} / L"2026-04");
     CHECK(resolve_active_capture_dir_for_time(fs::path{L"C:\\Caps"}, dt, false) == fs::path{L"C:\\Caps"});
 

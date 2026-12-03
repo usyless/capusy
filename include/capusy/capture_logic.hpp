@@ -187,4 +187,30 @@ struct CaptureDateTime {
     return dir / std::wstring_view{name};
 }
 
+/// Returns true when both process names are non-empty and match (ASCII case-insensitive).
+[[nodiscard]] inline bool same_process_name(std::string_view a, std::string_view b) noexcept {
+    if (a.empty() || a.size() != b.size()) return false;
+    const auto ascii_low = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (ascii_low(a[i]) != ascii_low(b[i])) return false;
+    }
+    return true;
+}
+
+/// Replaces a leading "capusy_" filename prefix on `path` with the sanitized `prefix` (if non-default).
+[[nodiscard]] inline std::filesystem::path apply_capture_prefix(const std::filesystem::path& path, std::wstring_view prefix) {
+    const FixedWString<64> clean = sanitize_capture_prefix(prefix);
+    if (clean.view() == L"capusy") return path;
+    const std::wstring fname = path.filename().wstring();
+    constexpr std::wstring_view kDefaultPrefix = L"capusy_";
+    if (!fname.starts_with(kDefaultPrefix)) return path;
+    std::wstring renamed;
+    renamed.reserve(clean.size() + (fname.size() - (kDefaultPrefix.size() - 1)));
+    renamed.append(clean.view());
+    renamed.append(std::wstring_view{fname}.substr(kDefaultPrefix.size() - 1));
+    return path.parent_path() / renamed;
+}
+
 } // namespace capusy

@@ -336,6 +336,7 @@ private:
             return;
         }
         pending_record_window_ = std::move(win_info);
+        pending_record_end_window_ = {};
         recording_stopping_ = false;
         sh_.recording_active = true;
 
@@ -367,6 +368,7 @@ private:
 
     void stop_recording() {
         if (!recorder_.recording() || recording_stopping_) return;
+        pending_record_end_window_ = foreground_window_info();
         recording_stopping_ = true;
         recorder_.request_stop();
         rec_overlay_->hide();
@@ -391,7 +393,9 @@ private:
         if (tray_hwnd_) KillTimer(tray_hwnd_, TIMER_REC_TRAY);
         update_tray_recording_visuals(false);
         WindowInfo win_info = std::move(pending_record_window_);
+        const WindowInfo end_win_info = std::move(pending_record_end_window_);
         pending_record_window_ = {};
+        pending_record_end_window_ = {};
         if (history_win_->visible()) history_win_->invalidate();
         if (settings_win_->visible()) settings_win_->invalidate();
         if (res.cancelled) {
@@ -405,6 +409,15 @@ private:
             }
             schedule_idle_trim();
             return;
+        }
+
+        if (same_process_name(win_info.process_name, end_win_info.process_name)) {
+            const fs::path renamed = apply_capture_prefix(res.path, to_wide(win_info.process_name));
+            if (renamed != res.path) {
+                std::error_code ec;
+                fs::rename(res.path, renamed, ec);
+                if (!ec) res.path = renamed;
+            }
         }
 
         CaptureEntry entry;
@@ -1047,6 +1060,7 @@ private:
     Shared sh_;
     RegionRecorder recorder_;
     WindowInfo pending_record_window_;
+    WindowInfo pending_record_end_window_;
     int balloon_target_tab_ = SettingsWindow::TAB_GENERAL;
     std::unique_ptr<HistoryWindow> history_win_;
     std::unique_ptr<SettingsWindow> settings_win_;
