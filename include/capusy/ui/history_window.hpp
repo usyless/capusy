@@ -54,6 +54,7 @@ public:
         cursor_arrow_ = LoadCursorW(nullptr, IDC_ARROW);
         cursor_hand_ = LoadCursorW(nullptr, IDC_HAND);
         cursor_ibeam_ = LoadCursorW(nullptr, IDC_IBEAM);
+        cursor_move_ = LoadCursorW(nullptr, IDC_SIZEALL);
         search_field_.placeholder = L"Search title, name, date…";
         return true;
     }
@@ -330,6 +331,7 @@ private:
         IdRow,
         IdScrollbar,
         IdPreviewArea,
+        IdPvZoomReset,
         IdActCopy,
         IdActOpen,
         IdActExplorer,
@@ -760,7 +762,114 @@ private:
         return e.kind == CaptureKind::Video && !is_gif_capture(e.format, e.path);
     }
 
+    static constexpr float PV_ZOOM_MIN = 1.0f;
+    static constexpr float PV_ZOOM_MAX = 8.0f;
+
+    [[nodiscard]] bool preview_zoomable() const noexcept {
+        const CaptureEntry* e = selected_entry();
+        return e && !is_playable_video(*e);
+    }
+
+    [[nodiscard]] bool preview_is_zoomed() const noexcept {
+        return preview_zoomable() && (pv_zoom_ > 1.001f || pv_target_zoom_ > 1.001f);
+    }
+
+    [[nodiscard]] bool pv_zoom_anim_active() const noexcept {
+        return preview_zoomable() &&
+               (std::abs(pv_target_zoom_ - pv_zoom_) >= 0.002f ||
+                std::abs(pv_target_pan_x_ - pv_pan_x_) >= 0.2f ||
+                std::abs(pv_target_pan_y_ - pv_pan_y_) >= 0.2f);
+    }
+
+    static void clamp_preview_pan_values(float& zoom, float& pan_x, float& pan_y, D2D1_RECT_F base, D2D1_RECT_F area) noexcept {
+        if (zoom <= 1.001f) {
+            zoom = 1.0f;
+            pan_x = 0.0f;
+            pan_y = 0.0f;
+            return;
+        }
+        const float max_x = std::max(0.0f, ((width(base) * zoom) - width(area)) * 0.5f);
+        const float max_y = std::max(0.0f, ((height(base) * zoom) - height(area)) * 0.5f);
+        pan_x = std::clamp(pan_x, -max_x, max_x);
+        pan_y = std::clamp(pan_y, -max_y, max_y);
+    }
+
+    void clamp_preview_pan(D2D1_RECT_F base, D2D1_RECT_F area) noexcept {
+        clamp_preview_pan_values(pv_zoom_, pv_pan_x_, pv_pan_y_, base, area);
+        clamp_preview_pan_values(pv_target_zoom_, pv_target_pan_x_, pv_target_pan_y_, base, area);
+    }
+
+    [[nodiscard]] D2D1_RECT_F apply_preview_zoom(D2D1_RECT_F base, D2D1_RECT_F area) noexcept {
+        pv_base_rect_ = base;
+        pv_area_rect_ = area;
+        clamp_preview_pan(base, area);
+        if (pv_zoom_ <= 1.001f) return base;
+        const float zw = width(base) * pv_zoom_;
+        const float zh = height(base) * pv_zoom_;
+        const float cx = ((base.left + base.right) * 0.5f) + pv_pan_x_;
+        const float cy = ((base.top + base.bottom) * 0.5f) + pv_pan_y_;
+        return D2D1::RectF(cx - (zw * 0.5f), cy - (zh * 0.5f), cx + (zw * 0.5f), cy + (zh * 0.5f));
+    }
+
+    void reset_preview_zoom() noexcept {
+        const bool was_pan = std::exchange(dragging_pv_pan_, false);
+        if (was_pan && hwnd_ && GetCapture() == hwnd_) ReleaseCapture();
+        pv_zoom_ = 1.0f;
+        pv_target_zoom_ = 1.0f;
+        pv_pan_x_ = 0.0f;
+        pv_pan_y_ = 0.0f;
+        pv_target_pan_x_ = 0.0f;
+        pv_target_pan_y_ = 0.0f;
+        pv_base_rect_ = {};
+        pv_area_rect_ = {};
+    }
+
+    void set_preview_zoom(float next_zoom, std::optional<D2D1_POINT_2F> anchor = std::nullopt, bool animate = true) {
+        if (!preview_zoomable()) return;
+        const float clamped = std::clamp(next_zoom, PV_ZOOM_MIN, PV_ZOOM_MAX);
+        const float snapped = clamped <= 1.01f ? 1.0f : clamped;
+        const bool do_anim = animate && !dragging_pv_pan_;
+        if (snapped <= 1.0f) {
+            pv_target_zoom_ = 1.0f;
+            pv_target_pan_x_ = 0.0f;
+            pv_target_pan_y_ = 0.0f;
+            if (!do_anim) {
+                pv_zoom_ = 1.0f;
+                pv_pan_x_ = 0.0f;
+                pv_pan_y_ = 0.0f;
+                invalidate();
+            } else {
+                start_anim();
+            }
+            return;
+        }
+        const float old_zoom = pv_target_zoom_;
+        const float ratio = snapped / std::max(old_zoom, 0.001f);
+        if (anchor && width(pv_base_rect_) > 0.0f && height(pv_base_rect_) > 0.0f) {
+            const float cx = (pv_base_rect_.left + pv_base_rect_.right) * 0.5f;
+            const float cy = (pv_base_rect_.top + pv_base_rect_.bottom) * 0.5f;
+            pv_target_pan_x_ = (anchor->x - cx) - ((anchor->x - (cx + pv_target_pan_x_)) * ratio);
+            pv_target_pan_y_ = (anchor->y - cy) - ((anchor->y - (cy + pv_target_pan_y_)) * ratio);
+        } else {
+            pv_target_pan_x_ *= ratio;
+            pv_target_pan_y_ *= ratio;
+        }
+        pv_target_zoom_ = snapped;
+        if (width(pv_base_rect_) > 0.0f && width(pv_area_rect_) > 0.0f) {
+            clamp_preview_pan_values(pv_target_zoom_, pv_target_pan_x_, pv_target_pan_y_, pv_base_rect_, pv_area_rect_);
+        }
+        if (!do_anim) {
+            pv_zoom_ = pv_target_zoom_;
+            pv_pan_x_ = pv_target_pan_x_;
+            pv_pan_y_ = pv_target_pan_y_;
+            invalidate();
+        } else {
+            start_anim();
+        }
+    }
+
     void sync_preview_media() {
+        reset_preview_zoom();
         if (!focused_row_) {
             video_.close();
             if (hwnd_) KillTimer(hwnd_, TIMER_VIDEO);
@@ -957,6 +1066,21 @@ private:
                 moving = true;
             }
         }
+        if (pv_zoom_anim_active()) {
+            const float a = 1.0f - std::exp(-dt * 22.0f);
+            pv_zoom_ += (pv_target_zoom_ - pv_zoom_) * a;
+            pv_pan_x_ += (pv_target_pan_x_ - pv_pan_x_) * a;
+            pv_pan_y_ += (pv_target_pan_y_ - pv_pan_y_) * a;
+            if (std::abs(pv_target_zoom_ - pv_zoom_) < 0.002f &&
+                std::abs(pv_target_pan_x_ - pv_pan_x_) < 0.2f &&
+                std::abs(pv_target_pan_y_ - pv_pan_y_) < 0.2f) {
+                pv_zoom_ = pv_target_zoom_;
+                pv_pan_x_ = pv_target_pan_x_;
+                pv_pan_y_ = pv_target_pan_y_;
+            } else {
+                moving = true;
+            }
+        }
         return moving;
     }
 
@@ -970,7 +1094,10 @@ private:
         const auto clear_r = wil::scope_exit([&] { rendering_ = false; });
 
         const double prev_scroll = scroll_;
-        if (dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1) {
+        const float prev_pv_zoom = pv_zoom_;
+        const float prev_pv_pan_x = pv_pan_x_;
+        const float prev_pv_pan_y = pv_pan_y_;
+        if (dragging_scroll_ || std::abs(target_scroll_ - scroll_) >= 0.1 || pv_zoom_anim_active()) {
             full_dirty_ = true;
         }
 
@@ -998,7 +1125,7 @@ private:
         }
 
         const bool anim = step_anim();
-        if (scroll_ != prev_scroll) {
+        if (scroll_ != prev_scroll || pv_zoom_ != prev_pv_zoom || pv_pan_x_ != prev_pv_pan_x || pv_pan_y_ != prev_pv_pan_y) {
             full_dirty_ = true;
         }
 
@@ -1082,6 +1209,7 @@ private:
             case IdVideoPlay:
             case IdVideoMute:
             case IdVideoScrub:
+            case IdPvZoomReset:
                 return true;
             case IdRow:
                 return idx >= 0 && idx < total_count_;
@@ -1126,6 +1254,10 @@ private:
                 return true;
             case IdSearchClear:
                 title = L"Clear search (Esc)";
+                return true;
+            case IdPvZoomReset:
+                title = L"Reset image zoom (0)";
+                subtitle = L"Ctrl+Wheel or +/- to zoom  •  Drag to pan";
                 return true;
             case IdFilterAll:
                 title = L"Show all captures";
@@ -1476,12 +1608,41 @@ private:
                 bmp = sh_.thumbs.get(tid);
             }
             if (bmp) {
-                cv.fill_bitmap_round(bmp, media_box, 8.0f, ThumbFit::Contain);
+                const D2D1_SIZE_F bsz = bmp->GetSize();
+                const float mw = width(media_box);
+                const float mh = height(media_box);
+                const float sc = (bsz.width > 0.0f && bsz.height > 0.0f) ? std::min(mw / bsz.width, mh / bsz.height) : 1.0f;
+                const float dw = bsz.width * sc;
+                const float dh = bsz.height * sc;
+                const D2D1_RECT_F base = rect(media_box.left + ((mw - dw) * 0.5f), media_box.top + ((mh - dh) * 0.5f), dw, dh);
+                const D2D1_RECT_F dest = apply_preview_zoom(base, media_box);
+                const D2D1_INTERPOLATION_MODE img_interp = (in_sizemove_ || dragging_pv_pan_ || pv_zoom_anim_active())
+                    ? D2D1_INTERPOLATION_MODE_LINEAR
+                    : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+                if (preview_is_zoomed()) {
+                    cv.push_clip(media_box);
+                    cv.bitmap(bmp, dest, img_interp);
+                    cv.pop_clip();
+                } else {
+                    cv.fill_bitmap_round(bmp, media_box, 8.0f, ThumbFit::Contain);
+                }
             } else {
                 const bool missing = sh_.previews.failed(tid);
                 cv.text(missing ? L"Image file not found on disk" : L"Loading preview…", media_box, Font::Body, cv.theme().outline, Align::Center);
             }
             cv.hit(stage, IdPreviewArea);
+            if (preview_is_zoomed()) {
+                FixedWString<16> ztxt = to_fixed_wstr<16>(static_cast<int>(std::lround(pv_zoom_ * 100.0f)));
+                ztxt.push_back(L'%');
+                const float zw = cv.measure(ztxt, Font::SmallSemi) + 20.0f;
+                const D2D1_RECT_F zr = rect(stage.right - 10.0f - zw, stage.top + 10.0f, zw, 26.0f);
+                const float zha = hover_.alpha(IdPvZoomReset);
+                cv.fill_round(zr, 13.0f, with_alpha(cv.theme().surface_highest, 0.90f));
+                cv.fill_round(zr, 13.0f, with_alpha(cv.theme().primary, lerp(0.16f, 0.28f, zha)));
+                cv.stroke_round(zr, 13.0f, with_alpha(cv.theme().primary, lerp(0.40f, 0.70f, zha)));
+                cv.text(ztxt, zr, Font::SmallSemi, cv.theme().primary, Align::Center);
+                cv.hit(zr, IdPvZoomReset);
+            }
         }
 
         // Bottom metadata & action footer
@@ -1859,7 +2020,22 @@ private:
                 invalidate();
                 return;
             }
+            case IdPvZoomReset:
+                set_preview_zoom(1.0f);
+                return;
             case IdPreviewArea: {
+                if (preview_is_zoomed()) {
+                    pv_target_zoom_ = pv_zoom_;
+                    pv_target_pan_x_ = pv_pan_x_;
+                    pv_target_pan_y_ = pv_pan_y_;
+                    dragging_pv_pan_ = true;
+                    pv_pan_drag_start_ = p;
+                    pv_pan_start_x_ = pv_pan_x_;
+                    pv_pan_start_y_ = pv_pan_y_;
+                    SetCapture(hwnd_);
+                    SetCursor(cursor_move_);
+                    return;
+                }
                 if (selection_.focus >= 0) {
                     drag_pending_ = true;
                     drag_idx_ = selection_.focus;
@@ -1879,7 +2055,11 @@ private:
         if (h->id == IdRow) {
             open_entry(h->index);
         } else if (h->id == IdPreviewArea) {
-            open_entry(selection_.focus);
+            if (preview_is_zoomed()) {
+                set_preview_zoom(1.0f);
+            } else {
+                open_entry(selection_.focus);
+            }
         }
     }
 
@@ -1907,6 +2087,20 @@ private:
         if (scrubbing_video_) {
             scrub_to_x(p.x);
             return;
+        }
+        if (dragging_pv_pan_) {
+            if (!preview_is_zoomed()) {
+                dragging_pv_pan_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                invalidate();
+            } else {
+                pv_pan_x_ = pv_target_pan_x_ = pv_pan_start_x_ + (p.x - pv_pan_drag_start_.x);
+                pv_pan_y_ = pv_target_pan_y_ = pv_pan_start_y_ + (p.y - pv_pan_drag_start_.y);
+                clamp_preview_pan(pv_base_rect_, pv_area_rect_);
+                SetCursor(cursor_move_);
+                invalidate();
+                return;
+            }
         }
         if (dragging_scroll_) {
             const double track_h = std::max(1.0, static_cast<double>(height(list_rect_) - 8.0f - height(scroll_thumb_)));
@@ -1947,6 +2141,8 @@ private:
         }
         if (h && h->id == IdSearchBox) {
             SetCursor(cursor_ibeam_);
+        } else if (h && h->id == IdPreviewArea && preview_is_zoomed()) {
+            SetCursor(cursor_move_);
         } else {
             SetCursor((h && h->id != IdPreviewArea && h->id != IdFooterInfo) ? cursor_hand_ : cursor_arrow_);
         }
@@ -1958,6 +2154,9 @@ private:
         drag_pending_ = false;
         dragging_scroll_ = false;
         dragging_search_ = false;
+        if (std::exchange(dragging_pv_pan_, false)) {
+            invalidate();
+        }
         if (deferred_select_idx_ >= 0 && deferred_select_idx_ < total_count_) {
             const int idx = std::exchange(deferred_select_idx_, -1);
             const int prev_focus = selection_.focus;
@@ -2039,6 +2238,10 @@ private:
             return;
         }
         if (vk == VK_ESCAPE) {
+            if (preview_is_zoomed()) {
+                set_preview_zoom(1.0f);
+                return;
+            }
             if (selection_count() > 1 && selection_.focus >= 0 && selection_.focus < total_count_) {
                 select_single_idx(selection_.focus);
                 invalidate();
@@ -2046,6 +2249,20 @@ private:
             }
             hide();
             return;
+        }
+        if (preview_zoomable()) {
+            if (vk == VK_OEM_PLUS || vk == VK_ADD) {
+                set_preview_zoom(pv_target_zoom_ * 1.25f);
+                return;
+            }
+            if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) {
+                set_preview_zoom(pv_target_zoom_ / 1.25f);
+                return;
+            }
+            if (vk == '0' || vk == VK_NUMPAD0) {
+                set_preview_zoom(1.0f);
+                return;
+            }
         }
         if (vk == VK_RETURN && !selection_.empty()) { open_selected_entries(); return; }
         if (vk == VK_DELETE && !selection_.empty()) { delete_selected_immediate(true); return; }
@@ -2223,10 +2440,17 @@ private:
                 if (!wheel_client_point(hwnd, lp, pt)) return 0;
                 const float s = target_.scale();
                 const D2D1_POINT_2F p{.x = static_cast<float>(pt.x) / s, .y = static_cast<float>(pt.y) / s};
+                const int raw = GET_WHEEL_DELTA_WPARAM(wp);
+                if (GetKeyState(VK_CONTROL) < 0 && preview_zoomable() && contains(preview_rect_, p)) {
+                    dismiss_tooltip();
+                    const float factor = std::pow(1.25f, static_cast<float>(raw) / static_cast<float>(WHEEL_DELTA));
+                    const bool animate = std::abs(raw) >= WHEEL_DELTA;
+                    set_preview_zoom(pv_target_zoom_ * factor, p, animate);
+                    return 0;
+                }
                 if (!contains(list_rect_, p) || max_scroll() <= 0.0) return 0;
                 dismiss_tooltip();
                 direct_manip_.stop();
-                const int raw = GET_WHEEL_DELTA_WPARAM(wp);
                 const double step = (static_cast<double>(raw) / static_cast<double>(WHEEL_DELTA)) * 96.0;
                 if (std::abs(raw) < WHEEL_DELTA) {
                     scroll_ = target_scroll_ = std::clamp(scroll_ - step, 0.0, max_scroll());
@@ -2322,9 +2546,21 @@ private:
     D2D1_RECT_F scrub_rect_{};
 
     bool dragging_scroll_ = false;
+    bool dragging_pv_pan_ = false;
     bool in_sizemove_ = false;
     bool minimized_ = false;
     float scroll_drag_offset_ = 0.0f;
+    float pv_zoom_ = 1.0f;
+    float pv_target_zoom_ = 1.0f;
+    float pv_pan_x_ = 0.0f;
+    float pv_pan_y_ = 0.0f;
+    float pv_target_pan_x_ = 0.0f;
+    float pv_target_pan_y_ = 0.0f;
+    D2D1_POINT_2F pv_pan_drag_start_{};
+    float pv_pan_start_x_ = 0.0f;
+    float pv_pan_start_y_ = 0.0f;
+    D2D1_RECT_F pv_base_rect_{};
+    D2D1_RECT_F pv_area_rect_{};
     bool scrubbing_video_ = false;
     bool drag_pending_ = false;
     bool dragging_out_ = false;
@@ -2341,6 +2577,7 @@ private:
     HCURSOR cursor_arrow_ = nullptr;
     HCURSOR cursor_hand_ = nullptr;
     HCURSOR cursor_ibeam_ = nullptr;
+    HCURSOR cursor_move_ = nullptr;
 };
 
 } // namespace capusy::ui
