@@ -211,6 +211,20 @@ private:
         toast_win_->on_clicked = [](const std::wstring& path) {
             if (!path.empty()) (void)open_file(path);
         };
+        toast_win_->on_reveal = [](const std::wstring& path) {
+            if (!path.empty()) (void)reveal_in_explorer(path);
+        };
+        toast_win_->on_delete = [this](const std::wstring& path, int64_t entry_id) {
+            if (path.empty()) return;
+            if (history_win_) history_win_->close_video_if_matching(path);
+            (void)delete_file_to_recycle_bin(path);
+            if (entry_id > 0) {
+                (void)sh_.history.remove(entry_id);
+                sh_.thumbs.evict(static_cast<uint64_t>(entry_id));
+                sh_.previews.evict(static_cast<uint64_t>(entry_id));
+            }
+            if (sh_.on_history_changed) sh_.on_history_changed();
+        };
 
         region_overlay_->on_screenshot_captured = [this](Raster&& raster, WindowInfo&& win_info) {
             enqueue_save(std::move(raster), CaptureMode::Region, std::move(win_info));
@@ -448,7 +462,7 @@ private:
         if (sh_.settings.show_corner_toast) {
             const std::wstring badge = to_wide(entry.format);
             toast_win_->show_capture(res.path.wstring(), res.first_frame ? &*res.first_frame : nullptr,
-                                     res.width, res.height, true, copied, badge);
+                                     res.width, res.height, true, copied, badge, entry.id);
         }
         schedule_idle_trim();
     }
@@ -495,7 +509,7 @@ private:
                     populate_clipboard_payload(clip, &job.raster, &wpath);
                 }
 
-                sh_.call([this, path = path.wstring(), raster = std::move(job.raster),
+                sh_.call([this, path = path.wstring(), entry_id = entry.id, raster = std::move(job.raster),
                           clip = std::move(clip), auto_copy = job.auto_copy] mutable {
                     bool copied = false;
                     if (auto_copy && !clip.paths.empty()) {
@@ -505,7 +519,7 @@ private:
                     }
                     if (history_win_->visible()) history_win_->reload_entries(false);
                     if (sh_.settings.show_corner_toast) {
-                        toast_win_->show_capture(path, &raster, raster.w, raster.h, false, copied);
+                        toast_win_->show_capture(path, &raster, raster.w, raster.h, false, copied, L"MP4", entry_id);
                     }
                     schedule_idle_trim();
                 });

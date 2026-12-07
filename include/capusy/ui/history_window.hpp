@@ -176,6 +176,12 @@ public:
         apply_search_filter(prev_id, keep_selection, sync_media);
     }
 
+    void close_video_if_matching(std::wstring_view path) noexcept {
+        if (video_.active() && video_.path() == path) {
+            video_.close();
+        }
+    }
+
     void apply_search_filter(int64_t preferred_id = -1, bool keep_selection = true, bool sync_media = true) {
         if (hwnd_) KillTimer(hwnd_, TIMER_SEARCH);
         if (preferred_id < 0 && keep_selection && focused_row_) {
