@@ -45,6 +45,10 @@ inline UINT msg_open_settings() noexcept {
     static const UINT m = RegisterWindowMessageW(L"capusy.open_settings");
     return m;
 }
+inline UINT msg_cli_action() noexcept {
+    static const UINT m = RegisterWindowMessageW(L"capusy.cli_action");
+    return m;
+}
 
 inline std::wstring lower(std::wstring_view s) {
     std::wstring out{s};

@@ -3,6 +3,7 @@
 // unthrottled rapid-fire captures, and releases GPU/UI resources whenever all windows are hidden.
 
 #include <capusy/capture.hpp>
+#include <capusy/cli.hpp>
 #include <capusy/recorder.hpp>
 #include <capusy/ui/history_window.hpp>
 #include <capusy/ui/recording_overlay.hpp>
@@ -64,7 +65,7 @@ struct SaveJob {
 
 class CapusyApp {
 public:
-    bool init(HINSTANCE inst, bool open_about_on_start = false) {
+    bool init(HINSTANCE inst, CliAction startup_action = CliAction::None, int startup_settings_tab = 0) {
         inst_ = inst;
         sh_.settings = load_settings();
         sh_.update_state = load_update_state();
@@ -87,6 +88,9 @@ public:
         RegisterClassExW(&wc);
         tray_hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, TRAY_CLASS, APP_NAME, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, this);
         if (!tray_hwnd_) return false;
+        ChangeWindowMessageFilterEx(tray_hwnd_, msg_open_history(), MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(tray_hwnd_, msg_open_settings(), MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(tray_hwnd_, msg_cli_action(), MSGFLT_ALLOW, nullptr);
         sh_.call_hwnd.store(tray_hwnd_, std::memory_order_release);
 
         history_win_ = std::make_unique<HistoryWindow>(sh_);
@@ -104,8 +108,10 @@ public:
         add_tray();
         register_hotkeys(true);
 
-        if (open_about_on_start) {
-            settings_win_->show(SettingsWindow::TAB_ABOUT);
+        if (startup_action != CliAction::None) {
+            PostMessageW(tray_hwnd_, msg_cli_action(),
+                         static_cast<WPARAM>(startup_action),
+                         static_cast<LPARAM>(startup_settings_tab));
         }
         settings_win_->maybe_auto_check_updates();
 
@@ -942,6 +948,10 @@ private:
             settings_win_->show(SettingsWindow::TAB_GENERAL);
             return 0;
         }
+        if (msg == msg_cli_action()) {
+            dispatch_cli_action(static_cast<CliAction>(wp), static_cast<int>(lp));
+            return 0;
+        }
         switch (msg) {
             case WM_HOTKEY: {
                 const int idx = static_cast<int>(wp) - HOTKEY_BASE_ID;
@@ -1042,6 +1052,48 @@ private:
                 break;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void dispatch_cli_action(CliAction action, int settings_tab) {
+        switch (action) {
+            case CliAction::None:
+                break;
+            case CliAction::FullScreenshot:
+                trigger_full_screenshot();
+                break;
+            case CliAction::RegionScreenshot:
+                trigger_region_screenshot();
+                break;
+            case CliAction::FullRecord:
+                trigger_full_recording();
+                break;
+            case CliAction::RegionRecord:
+                trigger_toggle_recording();
+                break;
+            case CliAction::StopRecording:
+                stop_recording();
+                break;
+            case CliAction::CancelRecording:
+                cancel_recording();
+                break;
+            case CliAction::ColorPicker:
+                trigger_color_picker();
+                break;
+            case CliAction::OpenHistory:
+                history_win_->show();
+                settings_win_->maybe_auto_check_updates();
+                break;
+            case CliAction::OpenSettings:
+                settings_win_->show(std::clamp(settings_tab, 0, SettingsWindow::TAB_COUNT - 1));
+                settings_win_->maybe_auto_check_updates();
+                break;
+            case CliAction::OpenFolder:
+                open_current_captures_folder();
+                break;
+            case CliAction::Quit:
+                PostQuitMessage(0);
+                break;
+        }
     }
 
     HINSTANCE inst_ = nullptr;
@@ -1183,21 +1235,31 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
         return run_apply_update(wait_pid, staging_root, target_dir, open_about);
     }
 
-    fs::path cleanup_dir;
-    bool open_about = false;
-    if (argv) {
+    std::vector<std::wstring_view> cli_args;
+    if (argv && argc > 1) {
+        cli_args.reserve(static_cast<size_t>(argc - 1));
         for (int i = 1; i < argc; ++i) {
-            const std::wstring_view a{argv[i]};
-            if (a == L"--cleanup-update" && i + 1 < argc) {
-                cleanup_dir = fs::path{argv[++i]};
-            } else if (a == L"--open-about") {
-                open_about = true;
-            }
+            cli_args.emplace_back(argv[i]);
         }
-        LocalFree(static_cast<HLOCAL>(argv));
     }
-    if (!cleanup_dir.empty()) {
-        cleanup_update_artifacts(cleanup_dir, exe_dir());
+    const CliOptions cli = parse_cli_args(cli_args);
+    if (argv) LocalFree(static_cast<HLOCAL>(argv));
+
+    if (cli.show_help) {
+        (void)ulp::win::cli::write_output(format_cli_help(APP_VERSION), false, L"capusy — Help");
+        return 0;
+    }
+    if (cli.show_version) {
+        (void)ulp::win::cli::write_output(format_cli_version(APP_VERSION), false, L"capusy — Version");
+        return 0;
+    }
+    if (!cli.error.empty()) {
+        const std::wstring msg = ulp::str::concat_strings(cli.error, L"\nRun 'capusy --help' for usage.\n");
+        (void)ulp::win::cli::write_output(msg, true, L"capusy — Invalid Argument");
+        return 2;
+    }
+    if (!cli.cleanup_update_dir.empty()) {
+        cleanup_update_artifacts(fs::path{cli.cleanup_update_dir}, exe_dir());
     }
 
     struct OleScope {
@@ -1216,15 +1278,30 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE, _In_ LPWSTR, _
 
     NamedMutexLock single_instance;
     if (!single_instance.try_lock(INSTANCE_MUTEX, 0)) {
-        if (HWND existing = FindWindowW(TRAY_CLASS, nullptr)) {
+        HWND existing = FindWindowW(TRAY_CLASS, nullptr);
+        for (int i = 0; i < 20 && !existing; ++i) {
+            Sleep(25);
+            existing = FindWindowW(TRAY_CLASS, nullptr);
+        }
+        if (existing) {
             AllowSetForegroundWindow(ASFW_ANY);
-            PostMessageW(existing, msg_open_history(), 0, 0);
+            if (cli.action != CliAction::None) {
+                PostMessageW(existing, msg_cli_action(),
+                             static_cast<WPARAM>(cli.action),
+                             static_cast<LPARAM>(cli.settings_tab));
+            } else {
+                PostMessageW(existing, msg_open_history(), 0, 0);
+            }
         }
         return 0;
     }
 
+    if (cli_action_requires_existing_instance(cli.action)) {
+        return 0;
+    }
+
     const auto app = std::make_unique<CapusyApp>();
-    if (!app->init(hInstance, open_about)) return 1;
+    if (!app->init(hInstance, cli.action, cli.settings_tab)) return 1;
     const int code = CapusyApp::run();
     app->shutdown();
     return code;

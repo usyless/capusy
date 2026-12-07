@@ -2,6 +2,7 @@
 
 #include <capusy/audio_capture.hpp>
 #include <capusy/capture_logic.hpp>
+#include <capusy/cli.hpp>
 #include <capusy/color_logic.hpp>
 #include <capusy/history_store.hpp>
 #include <capusy/hotkeys.hpp>
@@ -1032,6 +1033,88 @@ static void test_hover_tooltip_warm_reshow() {
     CHECK(tip.on_hover_changed_state(&r_c, true, true, 4001) == TooltipHoverAction::StartTimer);
 }
 
+static void test_cli_parsing() {
+    using namespace capusy;
+    {
+        const auto opts = parse_cli_args({});
+        CHECK(!opts.show_help && !opts.show_version && opts.error.empty());
+        CHECK(opts.action == CliAction::None);
+    }
+    for (const std::wstring_view flag : {std::wstring_view{L"-h"}, std::wstring_view{L"--help"}, std::wstring_view{L"/?"}}) {
+        const std::array<std::wstring_view, 1> args{flag};
+        const auto opts = parse_cli_args(args);
+        CHECK(opts.show_help && opts.error.empty());
+    }
+    for (const std::wstring_view flag : {std::wstring_view{L"-v"}, std::wstring_view{L"--version"}}) {
+        const std::array<std::wstring_view, 1> args{flag};
+        const auto opts = parse_cli_args(args);
+        CHECK(opts.show_version && opts.error.empty());
+    }
+    {
+        const std::array<std::wstring_view, 1> a1{L"--full"};
+        CHECK(parse_cli_args(a1).action == CliAction::FullScreenshot);
+        const std::array<std::wstring_view, 1> a2{L"--region"};
+        CHECK(parse_cli_args(a2).action == CliAction::RegionScreenshot);
+        const std::array<std::wstring_view, 1> a3{L"--record-full"};
+        CHECK(parse_cli_args(a3).action == CliAction::FullRecord);
+        const std::array<std::wstring_view, 1> a4{L"--record"};
+        CHECK(parse_cli_args(a4).action == CliAction::RegionRecord);
+        const std::array<std::wstring_view, 1> a5{L"--stop-recording"};
+        CHECK(parse_cli_args(a5).action == CliAction::StopRecording);
+        CHECK(cli_action_requires_existing_instance(CliAction::StopRecording));
+        const std::array<std::wstring_view, 1> a6{L"--cancel-recording"};
+        CHECK(parse_cli_args(a6).action == CliAction::CancelRecording);
+        CHECK(cli_action_requires_existing_instance(CliAction::CancelRecording));
+        const std::array<std::wstring_view, 1> a7{L"--color-picker"};
+        CHECK(parse_cli_args(a7).action == CliAction::ColorPicker);
+        const std::array<std::wstring_view, 1> a8{L"--history"};
+        CHECK(parse_cli_args(a8).action == CliAction::OpenHistory);
+        const std::array<std::wstring_view, 1> a9{L"--open-folder"};
+        CHECK(parse_cli_args(a9).action == CliAction::OpenFolder);
+        const std::array<std::wstring_view, 1> a10{L"--quit"};
+        CHECK(parse_cli_args(a10).action == CliAction::Quit);
+        CHECK(cli_action_requires_existing_instance(CliAction::Quit));
+        CHECK(!cli_action_requires_existing_instance(CliAction::RegionScreenshot));
+    }
+    {
+        const std::array<std::wstring_view, 1> a1{L"--settings"};
+        const auto o1 = parse_cli_args(a1);
+        CHECK(o1.action == CliAction::OpenSettings && o1.settings_tab == 0 && o1.error.empty());
+
+        const std::array<std::wstring_view, 2> a2{L"--settings", L"Recording"};
+        const auto o2 = parse_cli_args(a2);
+        CHECK(o2.action == CliAction::OpenSettings && o2.settings_tab == 2 && o2.error.empty());
+
+        const std::array<std::wstring_view, 2> a3{L"--settings-tab", L"hotkeys"};
+        const auto o3 = parse_cli_args(a3);
+        CHECK(o3.action == CliAction::OpenSettings && o3.settings_tab == 1 && o3.error.empty());
+
+        const std::array<std::wstring_view, 1> a4{L"--open-about"};
+        const auto o4 = parse_cli_args(a4);
+        CHECK(o4.action == CliAction::OpenSettings && o4.settings_tab == 3 && o4.error.empty());
+
+        const std::array<std::wstring_view, 2> bad_tab{L"--settings", L"bogus"};
+        CHECK(!parse_cli_args(bad_tab).error.empty());
+
+        const std::array<std::wstring_view, 1> missing_tab{L"--settings-tab"};
+        CHECK(!parse_cli_args(missing_tab).error.empty());
+    }
+    {
+        const std::array<std::wstring_view, 3> a{L"--cleanup-update", L"C:\\upd", L"--open-about"};
+        const auto o = parse_cli_args(a);
+        CHECK(o.error.empty() && o.cleanup_update_dir == L"C:\\upd" && o.action == CliAction::OpenSettings && o.settings_tab == 3);
+    }
+    {
+        const std::array<std::wstring_view, 1> bad{L"--unknown-flag"};
+        CHECK(!parse_cli_args(bad).error.empty());
+    }
+    const std::wstring help = format_cli_help(L"0.1.7");
+    CHECK(help.contains(L"capusy v0.1.7"));
+    CHECK(help.contains(L"--region"));
+    CHECK(help.contains(L"--record-full"));
+    CHECK(format_cli_version(L"0.1.7") == L"capusy v0.1.7\n");
+}
+
 int main() {
     test_startup_logic();
     test_hotkey_collisions();
@@ -1047,5 +1130,6 @@ int main() {
     test_color_logic();
     test_sharex_import();
     test_history_paging_and_search();
+    test_cli_parsing();
     return capusy::test::failures == 0 ? 0 : 1;
 }
