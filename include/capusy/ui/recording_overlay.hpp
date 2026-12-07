@@ -3,6 +3,7 @@
 #include "canvas.hpp"
 #include "shared.hpp"
 #include "widgets.hpp"
+#include "window_bounds.hpp"
 
 #include <capusy/recorder.hpp>
 
@@ -254,6 +255,9 @@ private:
         switch (msg) {
             case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
             case WM_ERASEBKGND: return 1;
+            case WM_DISPLAYCHANGE:
+                ensure_window_on_screen(hwnd, 40.0f, 120.0f, 24.0f, true);
+                return 0;
             case WM_TIMER:
                 self->render_pill();
                 return 0;

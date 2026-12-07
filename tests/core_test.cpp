@@ -14,6 +14,7 @@
 #include <capusy/ui/dirty_rects.hpp>
 #include <capusy/ui/fit.hpp>
 #include <capusy/ui/flow.hpp>
+#include <capusy/ui/window_bounds.hpp>
 #include <usylibpp/ui/tooltip.hpp>
 
 #include <array>
@@ -1131,5 +1132,22 @@ int main() {
     test_sharex_import();
     test_history_paging_and_search();
     test_cli_parsing();
+    {
+        using namespace capusy::ui;
+        const std::array<WindowRect, 1> single{WindowRect{0, 0, 1920, 1040}};
+        const GrabbableSpec spec = scaled_grabbable_spec(96u);
+        // On-screen window stays untouched
+        const WindowRect ok{100, 100, 900, 700};
+        CHECK(ensure_rect_on_screen(ok, single, single[0], spec) == ok);
+        // Title bar pushed off top edge -> pulled back into work area
+        const WindowRect top_off{100, -35, 900, 565};
+        CHECK(ensure_rect_on_screen(top_off, single, single[0], spec) == (WindowRect{100, 0, 900, 600}));
+        // Disconnected monitor -> pulled into primary work area
+        const WindowRect gone_mon{2400, 100, 3200, 700};
+        CHECK(ensure_rect_on_screen(gone_mon, single, single[0], spec) == (WindowRect{1120, 100, 1920, 700}));
+        // Oversized window -> shrunk to fit work area
+        const WindowRect huge{0, 0, 2500, 1500};
+        CHECK(clamp_rect_to_work_area(huge, single[0]) == single[0]);
+    }
     return capusy::test::failures == 0 ? 0 : 1;
 }

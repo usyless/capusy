@@ -2,6 +2,7 @@
 
 #include "canvas.hpp"
 #include "shared.hpp"
+#include "window_bounds.hpp"
 
 #include <capusy/color_logic.hpp>
 
@@ -81,11 +82,21 @@ public:
         const float img_h_dip = std::clamp(w_dip * aspect, 84.0f, w_dip * 0.72f);
         const float h_dip = img_h_dip + 34.0f;
 
-        const int px_w = static_cast<int>(std::lround(w_dip * s));
-        const int px_h = static_cast<int>(std::lround(h_dip * s));
         const int margin = static_cast<int>(std::lround(16.0f * s));
-        const int x = mi.rcWork.right - px_w - margin;
-        const int y = mi.rcWork.bottom - px_h - margin;
+        const int raw_w = static_cast<int>(std::lround(w_dip * s));
+        const int raw_h = static_cast<int>(std::lround(h_dip * s));
+        const WindowRect work{.left = mi.rcWork.left, .top = mi.rcWork.top, .right = mi.rcWork.right, .bottom = mi.rcWork.bottom};
+        const WindowRect desired{
+            .left = mi.rcWork.right - raw_w - margin,
+            .top = mi.rcWork.bottom - raw_h - margin,
+            .right = mi.rcWork.right - margin,
+            .bottom = mi.rcWork.bottom - margin,
+        };
+        const WindowRect placed = clamp_rect_to_work_area(desired, work);
+        const int x = placed.left;
+        const int y = placed.top;
+        const int px_w = placed.width();
+        const int px_h = placed.height();
 
         SetWindowPos(hwnd_, HWND_TOPMOST, x, y, px_w, px_h, SWP_NOACTIVATE);
         if (!target_.ready()) {
@@ -172,11 +183,21 @@ public:
 
         const float w_dip = std::clamp(sh_.settings.toast_width_dip, 210.0f, 320.0f);
         constexpr float h_dip = 70.0f;
-        const int px_w = static_cast<int>(std::lround(w_dip * s));
-        const int px_h = static_cast<int>(std::lround(h_dip * s));
         const int margin = static_cast<int>(std::lround(16.0f * s));
-        const int x = mi.rcWork.right - px_w - margin;
-        const int y = mi.rcWork.bottom - px_h - margin;
+        const int raw_w = static_cast<int>(std::lround(w_dip * s));
+        const int raw_h = static_cast<int>(std::lround(h_dip * s));
+        const WindowRect work{.left = mi.rcWork.left, .top = mi.rcWork.top, .right = mi.rcWork.right, .bottom = mi.rcWork.bottom};
+        const WindowRect desired{
+            .left = mi.rcWork.right - raw_w - margin,
+            .top = mi.rcWork.bottom - raw_h - margin,
+            .right = mi.rcWork.right - margin,
+            .bottom = mi.rcWork.bottom - margin,
+        };
+        const WindowRect placed = clamp_rect_to_work_area(desired, work);
+        const int x = placed.left;
+        const int y = placed.top;
+        const int px_w = placed.width();
+        const int px_h = placed.height();
 
         SetWindowPos(hwnd_, HWND_TOPMOST, x, y, px_w, px_h, SWP_NOACTIVATE);
         if (!target_.ready()) {

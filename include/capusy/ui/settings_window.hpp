@@ -4,6 +4,7 @@
 #include "direct_manipulation.hpp"
 #include "shared.hpp"
 #include "widgets.hpp"
+#include "window_bounds.hpp"
 #include "window_lifecycle.hpp"
 
 #include <capusy/audio_capture.hpp>
@@ -108,10 +109,14 @@ public:
         pending_dirty_.clear();
         anim_active_ = false;
         if (!was_visible) {
+            ensure_window_on_screen(hwnd_);
             render(true);
             ShowWindow(hwnd_, saved_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
         } else if (IsIconic(hwnd_)) {
             ShowWindow(hwnd_, SW_RESTORE);
+            ensure_window_on_screen(hwnd_);
+        } else {
+            ensure_window_on_screen(hwnd_);
         }
         SetForegroundWindow(hwnd_);
         SetFocus(hwnd_);
@@ -222,14 +227,18 @@ private:
     bool ensure_hwnd() {
         if (hwnd_) return true;
         const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        const auto initial_size = [style](UINT dpi) noexcept {
+            const float s = (dpi > 0 ? static_cast<float>(dpi) : 96.0f) / 96.0f;
+            RECT rc{.left = 0, .top = 0, .right = static_cast<LONG>(840 * s), .bottom = static_cast<LONG>(680 * s)};
+            AdjustWindowRectExForDpi(&rc, style, FALSE, 0, dpi);
+            return SIZE{.cx = rc.right - rc.left, .cy = rc.bottom - rc.top};
+        };
         const UINT sys_dpi = GetDpiForSystem();
-        const float s = (sys_dpi > 0 ? static_cast<float>(sys_dpi) : 96.0f) / 96.0f;
-        RECT rc{.left = 0, .top = 0, .right = static_cast<LONG>(840 * s), .bottom = static_cast<LONG>(680 * s)};
-        AdjustWindowRectExForDpi(&rc, style, FALSE, 0, sys_dpi);
+        const SIZE guess = initial_size(sys_dpi);
 
         hwnd_ = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP, SETTINGS_CLASS, L"capusy — Settings",
-            style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+            style, CW_USEDEFAULT, CW_USEDEFAULT, guess.cx, guess.cy,
             nullptr, nullptr, inst_, this);
         if (!hwnd_) return false;
 
@@ -237,6 +246,13 @@ private:
             WINDOWPLACEMENT wp = *saved_placement_;
             wp.showCmd = SW_HIDE;
             SetWindowPlacement(hwnd_, &wp);
+            ensure_window_on_screen(hwnd_);
+        } else {
+            if (const UINT dpi = GetDpiForWindow(hwnd_); dpi != 0 && dpi != sys_dpi) {
+                const SIZE sz = initial_size(dpi);
+                SetWindowPos(hwnd_, nullptr, 0, 0, sz.cx, sz.cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            ensure_window_on_screen(hwnd_, 40.0f, 160.0f, 24.0f, true);
         }
         icons_.apply(hwnd_, inst_, 101);
         direct_manip_.set_on_activity([this] { start_anim(); });
@@ -2865,7 +2881,14 @@ private:
                 return 0;
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
+                ensure_window_on_screen(hwnd);
                 invalidate();
+                return 0;
+            case WM_DISPLAYCHANGE:
+                if (visible()) {
+                    ensure_window_on_screen(hwnd);
+                    invalidate();
+                }
                 return 0;
             case WM_SIZE:
                 minimized_ = (wp == SIZE_MINIMIZED);
