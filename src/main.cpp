@@ -701,6 +701,7 @@ private:
 
     void perform_idle_trim() {
         if (any_ui_active()) return;
+        if (history_win_) history_win_->release_idle_resources();
         sh_.thumbs.clear();
         sh_.thumbs.stop();
         sh_.previews.clear();

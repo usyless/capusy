@@ -129,7 +129,18 @@ public:
         dragging_search_ = false;
         deferred_select_idx_ = -1;
         video_.set_notify(nullptr, 0);
-        video_.shutdown();
+        video_.close_async(true);
+
+        // Destroy the HWND before clearing caches so Windows plays its native close
+        // animation immediately on every close and its native open animation on reopen.
+        if (async_drops_.empty()) {
+            DestroyWindow(h);
+            target_.release();
+        } else {
+            ShowWindow(h, SW_HIDE);
+            target_.release();
+        }
+
         sh_.previews.clear();
         sh_.thumbs.clear();
         page_cache_.clear();
@@ -156,16 +167,14 @@ public:
         full_dirty_ = true;
         hover_.set(IdNone, 0, false);
 
-        // Destroy the HWND when no async drag is in flight so Windows plays its native close
-        // animation on every close and its native open animation on every subsequent reopen.
-        if (async_drops_.empty()) {
-            DestroyWindow(h);
-            target_.release();
-        } else {
-            ShowWindow(h, SW_HIDE);
-            target_.release();
-        }
         if (sh_.on_visibility_changed) sh_.on_visibility_changed();
+    }
+
+    /// Releases Media Foundation and any pending background video teardown once fully idle.
+    void release_idle_resources() noexcept {
+        if (!visible()) {
+            video_.shutdown();
+        }
     }
 
     void reload_entries(bool keep_selection = true, bool sync_media = true) {
