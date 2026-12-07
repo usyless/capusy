@@ -12,6 +12,10 @@ Guidelines for working in the `capusy` repository (C++23, Win32, Direct2D).
 
 - **capusy version**: Bump `VERSION` in `project(capusy VERSION ...)` in `CMakeLists.txt` — nowhere else.
 
+## Command Line Arguments & Help
+
+- When adding a new feature where CLI exposure makes sense, update the command-line argument parsing and the `--help` / usage output to match.
+
 ## Static Analysis (`clang-tidy`)
 
 - After making C/C++ edits, verify that your changes do not introduce any `clang-tidy` warnings (rules are defined in `.clang-tidy`).
