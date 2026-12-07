@@ -259,6 +259,7 @@ private:
         IdToggleAutoCopy,
         IdToggleCaptureCursor,
         IdToggleInstantRegion,
+        IdToggleHwAccel,
         IdToggleRegionSnap,
         IdToggleThinBorder,
         IdToggleRegionMagnifier,
@@ -419,6 +420,7 @@ private:
         sw_auto_copy_.set(sh_.settings.auto_copy_clipboard ? 1.0f : 0.0f, animate);
         sw_cap_cursor_.set(sh_.settings.capture_cursor ? 1.0f : 0.0f, animate);
         sw_instant_region_.set(sh_.settings.region_instant_capture ? 1.0f : 0.0f, animate);
+        sw_hw_accel_.set(sh_.settings.hardware_acceleration ? 1.0f : 0.0f, animate);
         sw_region_snap_.set(sh_.settings.region_snap_enabled ? 1.0f : 0.0f, animate);
         sw_thin_border_.set(sh_.settings.thin_selection_border ? 1.0f : 0.0f, animate);
         sw_region_magnifier_.set(sh_.settings.region_show_magnifier ? 1.0f : 0.0f, animate);
@@ -491,6 +493,7 @@ private:
         check(sw_auto_copy_, IdToggleAutoCopy);
         check(sw_cap_cursor_, IdToggleCaptureCursor);
         check(sw_instant_region_, IdToggleInstantRegion);
+        check(sw_hw_accel_, IdToggleHwAccel);
         check(sw_region_snap_, IdToggleRegionSnap);
         check(sw_thin_border_, IdToggleThinBorder);
         check(sw_region_magnifier_, IdToggleRegionMagnifier);
@@ -522,6 +525,7 @@ private:
         if (sw_auto_copy_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_cap_cursor_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_instant_region_.step(dt, 22.0f, 0.004f)) moving = true;
+        if (sw_hw_accel_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_region_snap_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_thin_border_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_region_magnifier_.step(dt, 22.0f, 0.004f)) moving = true;
@@ -820,6 +824,7 @@ private:
             case IdToggleAutoCopy:
             case IdToggleCaptureCursor:
             case IdToggleInstantRegion:
+            case IdToggleHwAccel:
             case IdToggleThinBorder:
             case IdToggleRegionMagnifier:
             case IdToggleRegionCrosshairs:
@@ -929,6 +934,7 @@ private:
             case IdToggleAutoCopy: title = L"Automatically copy new captures to the clipboard"; return true;
             case IdToggleCaptureCursor: title = L"Include the mouse pointer in screenshots"; return true;
             case IdToggleInstantRegion: title = L"Save region on release without opening annotation tools"; return true;
+            case IdToggleHwAccel: title = L"Use GPU hardware acceleration for UI rendering (disable to use WARP software rendering)"; return true;
             case IdToggleThinBorder: title = L"Use a crisp 1px border for region selection and screen recording"; return true;
             case IdToggleRegionMagnifier: title = L"Show the pixel magnifier loupe while selecting a region or hovering resize corners"; return true;
             case IdToggleRegionCrosshairs: title = L"Draw horizontal and vertical alignment lines across the screen from the cursor"; return true;
@@ -1230,10 +1236,12 @@ private:
             const std::wstring_view l2 = L"Copy screenshots to clipboard automatically";
             const std::wstring_view l3 = L"Include mouse cursor in screenshots";
             const std::wstring_view l4 = L"Instant region screenshot (capture on release, skip editor)";
+            const std::wstring_view l5 = L"Hardware acceleration (GPU rendering)";
             const float r1_h = toggle_row_height(cv, l1, rw);
             const float r2_h = toggle_row_height(cv, l2, rw);
             const float r3_h = toggle_row_height(cv, l3, rw);
             const float r4_h = toggle_row_height(cv, l4, rw);
+            const float r5_h = toggle_row_height(cv, l5, rw);
 
             Flow dir_row{8.0f, 8.0f};
             dir_row.add(std::min(220.0f, rw), 34.0f, [&](D2D1_RECT_F well) {
@@ -1252,7 +1260,8 @@ private:
             const float r2_y = r1_y + r1_h + 6.0f;
             const float r3_y = r2_y + r2_h + 6.0f;
             const float r4_y = r3_y + r3_h + 6.0f;
-            const float line_y = r4_y + r4_h + 8.0f;
+            const float r5_y = r4_y + r4_h + 6.0f;
+            const float line_y = r5_y + r5_h + 8.0f;
             const float dir_lbl_y = line_y + 12.0f;
             const float dir_row_y = dir_lbl_y + 22.0f;
             const float card_h = (dir_row_y + dir_row.height(rw) + 16.0f) - y;
@@ -1264,6 +1273,7 @@ private:
             draw_toggle_row(cv, lx, r2_y, rw, r2_h, l2, hover_.alpha(IdToggleAutoCopy), sw_auto_copy_.value, IdToggleAutoCopy);
             draw_toggle_row(cv, lx, r3_y, rw, r3_h, l3, hover_.alpha(IdToggleCaptureCursor), sw_cap_cursor_.value, IdToggleCaptureCursor);
             draw_toggle_row(cv, lx, r4_y, rw, r4_h, l4, hover_.alpha(IdToggleInstantRegion), sw_instant_region_.value, IdToggleInstantRegion);
+            draw_toggle_row(cv, lx, r5_y, rw, r5_h, l5, hover_.alpha(IdToggleHwAccel), sw_hw_accel_.value, IdToggleHwAccel);
 
             cv.hline(lx, lx + rw, line_y, with_alpha(cv.theme().outline_variant, 0.5f));
             cv.text(L"Capture save folder", rect(lx, dir_lbl_y, rw, 20.0f), Font::SmallSemi, cv.theme().on_surface_variant);
@@ -2525,6 +2535,14 @@ private:
                 sync_state(true);
                 start_anim();
                 return;
+            case IdToggleHwAccel:
+                sh_.settings.hardware_acceleration = !sh_.settings.hardware_acceleration;
+                sh_.save();
+                (void)sh_.gfx.set_hardware_acceleration(sh_.settings.hardware_acceleration, hwnd_);
+                sync_state(true);
+                start_anim();
+                if (sh_.on_redraw_all) sh_.on_redraw_all();
+                return;
             case IdToggleRegionSnap:
                 sh_.settings.region_snap_enabled = !sh_.settings.region_snap_enabled;
                 sh_.save();
@@ -3051,6 +3069,7 @@ private:
     AnimFloat sw_auto_copy_;
     AnimFloat sw_cap_cursor_;
     AnimFloat sw_instant_region_;
+    AnimFloat sw_hw_accel_;
     AnimFloat sw_region_snap_;
     AnimFloat sw_thin_border_;
     AnimFloat sw_region_magnifier_;

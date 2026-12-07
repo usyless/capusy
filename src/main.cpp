@@ -70,7 +70,7 @@ public:
         sh_.update_state = load_update_state();
         (void)sh_.history.open(history_db_path());
 
-        if (!sh_.gfx.init()) {
+        if (!sh_.gfx.init(sh_.settings.hardware_acceleration)) {
             MessageBoxW(nullptr, L"Failed to initialize Direct3D / Direct2D 1.3.", APP_NAME, MB_ICONERROR | MB_OK);
             return false;
         }

@@ -75,6 +75,9 @@ struct Settings {
     // Updates
     bool auto_check_updates = true;
 
+    // Rendering
+    bool hardware_acceleration = true; // Use GPU hardware rendering via Direct3D/Direct2D (false = WARP software)
+
     [[nodiscard]] ImageFormat resolved_image_format() const noexcept {
         return parse_image_format(image_format);
     }
