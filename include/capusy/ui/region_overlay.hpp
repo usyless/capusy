@@ -2068,7 +2068,7 @@ private:
         const LONG ny = std::clamp<LONG>(cursor_vpt_.y + dy, capture_->bounds.top, capture_->bounds.bottom - 1);
         cursor_vpt_ = {.x = nx, .y = ny};
         SetCursorPos(nx, ny);
-        render_loupe_monitors();
+        schedule_loupe_monitors();
     }
 
     // ------------------------------------------------------------------------------------------
@@ -2473,8 +2473,8 @@ private:
             if (hovered_monitor_idx_ != mw.index) {
                 const size_t prev_idx = hovered_monitor_idx_;
                 hovered_monitor_idx_ = mw.index;
-                if (prev_idx < monitors_.size()) render_monitor(*monitors_[prev_idx], true);
-                render_monitor(mw, true);
+                if (prev_idx < monitors_.size()) schedule_monitor(*monitors_[prev_idx], true);
+                schedule_monitor(mw, true);
             }
             return;
         }
@@ -2910,7 +2910,7 @@ private:
                     const bool ok = build_tooltip(hover_id_, hover_idx_, tip_title, tip_sub);
                     if (tooltip_.on_timer(hwnd, TIMER_TOOLTIP, ok, std::move(tip_title), std::move(tip_sub), true)) {
                         start_tooltip_anim(hwnd);
-                        render_monitor(mw);
+                        schedule_monitor(mw);
                     }
                     return 0;
                 }
@@ -2919,7 +2919,7 @@ private:
                     const float dt = std::clamp(std::chrono::duration<float>(now - last_tooltip_anim_).count(), 0.001f, 0.05f);
                     last_tooltip_anim_ = now;
                     const bool moving = tooltip_.step(dt);
-                    render_monitor(mw);
+                    schedule_monitor(mw);
                     if (!moving) KillTimer(hwnd, TIMER_TOOLTIP_ANIM);
                     return 0;
                 }
@@ -2961,15 +2961,15 @@ private:
                         const auto next = static_cast<size_t>(std::clamp(static_cast<int>(thick_idx_) + steps, 0, static_cast<int>(THICKNESSES.size()) - 1));
                         if (next != thick_idx_) {
                             thick_idx_ = next;
-                            render_all();
+                            schedule_all();
                         } else if (tip_vis) {
-                            render_monitor(mw);
+                            schedule_monitor(mw);
                         }
                     } else if (tip_vis) {
-                        render_monitor(mw);
+                        schedule_monitor(mw);
                     }
                 } else if (tip_vis) {
-                    render_monitor(mw);
+                    schedule_monitor(mw);
                 }
                 return 0;
             }
