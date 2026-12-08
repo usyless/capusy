@@ -5,7 +5,7 @@ set(CMAKE_FIND_USE_PACKAGE_REGISTRY OFF CACHE BOOL "" FORCE)
 
 project(
     capusy
-    VERSION 0.1.10
+    VERSION 0.1.11
     LANGUAGES C CXX RC
 )
 
