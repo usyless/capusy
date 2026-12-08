@@ -953,6 +953,7 @@ private:
         }
 
         const auto now = std::chrono::steady_clock::now();
+        const auto pacer_period_us = static_cast<int64_t>(1'000'000u / std::max(pacer_hz_, 30u));
         for (const auto& m : monitors_) {
             if (!m->target.ready()) continue;
             const bool is_cursor_mon = (m.get() == cursor_mw);
@@ -960,7 +961,9 @@ private:
 
             const uint32_t hz = std::max(m->refresh_hz, 30u);
             const auto period_us = static_cast<int64_t>(1'000'000u / hz);
-            const int64_t min_gap_us = (hz >= pacer_hz_) ? (period_us / 2) : ((period_us * 95) / 100);
+            // Allow half a pacer tick of timing/render jitter so a secondary monitor (e.g. 120 Hz
+            // paced by a 240 Hz timer) never slips to the next tick (80 fps judder).
+            const int64_t min_gap_us = std::max<int64_t>(period_us / 2, period_us - (pacer_period_us / 2));
             const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - m->last_present_tp).count();
             if (m->last_present_tp.time_since_epoch().count() != 0 && elapsed_us < min_gap_us) {
                 continue;
@@ -969,6 +972,7 @@ private:
             if (!m->needs_present) {
                 m->pending_dirty.push_back(D2D1::RectF(0.0f, 0.0f, 1.0f, 1.0f));
             }
+            m->last_present_tp = now;
             render_monitor(*m, false);
         }
     }
@@ -1116,7 +1120,9 @@ private:
             draw_monitor(mw, cv, show_toolbar);
         });
         if (ok) {
-            mw.last_present_tp = std::chrono::steady_clock::now();
+            if (mw.last_present_tp.time_since_epoch().count() == 0) {
+                mw.last_present_tp = std::chrono::steady_clock::now();
+            }
             mw.full_dirty = false;
             mw.needs_present = false;
             mw.pending_dirty.clear();
