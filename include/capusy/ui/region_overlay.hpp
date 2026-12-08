@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace capusy::ui {
@@ -212,6 +214,20 @@ inline void render_annotation(ID2D1DeviceContext6* dc, ID2D1Factory* factory, ID
     }
 }
 
+/// Queries the current display refresh rate (Hz) for `hmon`, falling back to 60 Hz.
+[[nodiscard]] inline uint32_t query_monitor_refresh_hz(HMONITOR hmon) noexcept {
+    if (!hmon) return 60u;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hmon, &mi)) return 60u;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1u) {
+        return dm.dmDisplayFrequency;
+    }
+    return 60u;
+}
+
 /// Per-monitor frozen-frame region capture & annotation overlay.
 /// Uses ONE borderless topmost Direct2D window per HMONITOR (instead of one giant SM_XVIRTUALSCREEN window)
 /// so mixed-DPI monitors render at crisp native DPI, never exceed GPU texture limits, and avoid wasting VRAM
@@ -351,6 +367,7 @@ public:
             mw_ptr->owner = this;
             mw_ptr->index = monitors_.size();
             mw_ptr->info = mi;
+            mw_ptr->refresh_hz = query_monitor_refresh_hz(mi.hmon);
 
             mw_ptr->hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -388,11 +405,13 @@ public:
         if (primary_or_cursor_hwnd) {
             SetForegroundWindow(primary_or_cursor_hwnd);
             SetFocus(primary_or_cursor_hwnd);
+            start_vsync_pacer(primary_or_cursor_hwnd);
         }
         return true;
     }
 
     void cancel() noexcept {
+        stop_vsync_pacer();
         if (monitors_.empty() && !capture_) return;
         const bool was_active = !monitors_.empty();
         if (GetCapture() != nullptr) {
@@ -512,12 +531,15 @@ private:
         RegionOverlay* owner = nullptr;
         size_t index = 0;
         MonitorInfo info{};
+        uint32_t refresh_hz = 60u;
+        std::chrono::steady_clock::time_point last_present_tp{};
         HWND hwnd = nullptr;
         WindowTarget target;
         wil::com_ptr<ID2D1Bitmap1> frozen_bmp;
         std::vector<Hit> hits;
         std::vector<Hit> scratch_hits;
         bool full_dirty = true;
+        bool needs_present = false;
         std::vector<D2D1_RECT_F> pending_dirty;
         std::optional<D2D1_RECT_F> last_reticle_dirty;
         std::optional<D2D1_RECT_F> last_loupe_dirty;
@@ -743,6 +765,214 @@ private:
         return cmw != nullptr && should_show_region_cursor_tools(*cmw);
     }
 
+    static constexpr UINT WM_OVERLAY_VSYNC = WM_APP + 0x51u;
+
+    /// Starts a lightweight high-resolution timer pacer while the overlay is open so VRR / FreeSync /
+    /// G-Sync monitors stay at their peak refresh rate instead of dropping down when the cursor is idle.
+    /// Uses a wall-clock waitable timer (rather than `WaitForVBlank` / `DwmFlush`) so a momentary VRR
+    /// dip to 60 Hz cannot trap the pacer at 60 Hz or double-wait when driver VSync is forced on.
+    void start_vsync_pacer(HWND notify_hwnd) noexcept {
+        stop_vsync_pacer();
+        if (!notify_hwnd || monitors_.empty()) return;
+
+        uint32_t max_hz = 60u;
+        for (const auto& m : monitors_) {
+            max_hz = std::max(max_hz, m->refresh_hz);
+        }
+        pacer_hz_ = max_hz;
+
+        vsync_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!vsync_stop_event_) return;
+
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!timer) {
+            timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        }
+        if (!timer) {
+            CloseHandle(vsync_stop_event_);
+            vsync_stop_event_ = nullptr;
+            return;
+        }
+
+        vsync_stop_.store(false, std::memory_order_release);
+        vsync_pending_.store(false, std::memory_order_release);
+        const HANDLE stop_ev = vsync_stop_event_;
+        const auto period = std::chrono::nanoseconds(1'000'000'000LL / std::max(max_hz, 60u));
+        try {
+            vsync_thread_ = std::thread([this, notify_hwnd, stop_ev, timer, period] {
+                const std::array<HANDLE, 2> handles = {stop_ev, timer};
+                auto next_tick = std::chrono::steady_clock::now() + period;
+                while (!vsync_stop_.load(std::memory_order_acquire)) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (next_tick <= now) {
+                        next_tick = now + period;
+                    }
+                    const auto rem_100ns = std::max<int64_t>(
+                        1, std::chrono::duration_cast<std::chrono::nanoseconds>(next_tick - now).count() / 100);
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -rem_100ns;
+                    if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                        break;
+                    }
+                    const DWORD wait_rc = WaitForMultipleObjects(2u, handles.data(), FALSE, INFINITE);
+                    if (wait_rc != WAIT_OBJECT_0 + 1u || vsync_stop_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    next_tick += period;
+                    if (!vsync_pending_.exchange(true, std::memory_order_acq_rel)) {
+                        PostMessageW(notify_hwnd, WM_OVERLAY_VSYNC, 0, 0);
+                    }
+                }
+                CloseHandle(timer);
+            });
+        } catch (...) {
+            CloseHandle(timer);
+            CloseHandle(vsync_stop_event_);
+            vsync_stop_event_ = nullptr;
+            vsync_stop_.store(true, std::memory_order_release);
+        }
+    }
+
+    void stop_vsync_pacer() noexcept {
+        vsync_stop_.store(true, std::memory_order_release);
+        if (vsync_stop_event_) {
+            SetEvent(vsync_stop_event_);
+        }
+        if (vsync_thread_.joinable()) {
+            vsync_thread_.join();
+        }
+        if (vsync_stop_event_) {
+            CloseHandle(vsync_stop_event_);
+            vsync_stop_event_ = nullptr;
+        }
+        vsync_pending_.store(false, std::memory_order_release);
+        loupe_dirty_ = false;
+    }
+
+    void schedule_all() {
+        if (!vsync_thread_.joinable()) {
+            render_all();
+            return;
+        }
+        visible_handles_mask_ = compute_visible_handles_mask();
+        for (const auto& m : monitors_) {
+            m->full_dirty = true;
+            m->pending_dirty.clear();
+            m->needs_present = true;
+        }
+        loupe_dirty_ = false;
+    }
+
+    void schedule_monitor(MonitorWindow& mw, bool force_full = false) {
+        if (!vsync_thread_.joinable()) {
+            render_monitor(mw, force_full);
+            return;
+        }
+        if (force_full) {
+            mw.full_dirty = true;
+            mw.pending_dirty.clear();
+        }
+        mw.needs_present = true;
+    }
+
+    void schedule_loupe_monitors() {
+        if (!vsync_thread_.joinable()) {
+            render_loupe_monitors();
+            return;
+        }
+        loupe_dirty_ = true;
+    }
+
+    void schedule_vrect_dirty(const RECT& vrect) {
+        if (!vsync_thread_.joinable()) {
+            render_vrect_dirty(vrect);
+            return;
+        }
+        const RECT clipped = rect_intersect(vrect, selection_);
+        if (!rect_valid(clipped)) return;
+        for (const auto& m : monitors_) {
+            const RECT mr = rect_intersect(clipped, m->info.rect);
+            if (!rect_valid(mr)) continue;
+            const float inv_s = 1.0f / m->target.scale();
+            const auto mon_x = static_cast<float>(m->info.rect.left);
+            const auto mon_y = static_cast<float>(m->info.rect.top);
+            m->pending_dirty.push_back(D2D1::RectF(
+                (static_cast<float>(mr.left) - mon_x) * inv_s,
+                (static_cast<float>(mr.top) - mon_y) * inv_s,
+                (static_cast<float>(mr.right) - mon_x) * inv_s,
+                (static_cast<float>(mr.bottom) - mon_y) * inv_s));
+            m->needs_present = true;
+        }
+    }
+
+    void queue_loupe_dirty_rects(MonitorWindow& mw) const {
+        const LoupeRects lr = compute_loupe_rects(mw);
+        const bool had_any = mw.last_reticle_dirty.has_value() || mw.last_loupe_dirty.has_value() ||
+                             mw.last_hint_dirty.has_value() || mw.last_crosshair_v_dirty.has_value() ||
+                             mw.last_crosshair_h_dirty.has_value();
+        const bool has_any = lr.reticle.has_value() || lr.card.has_value() || lr.hint.has_value() ||
+                             lr.crosshair_v.has_value() || lr.crosshair_h.has_value();
+        if (!had_any && !has_any && mw.pending_dirty.empty() && !mw.full_dirty) return;
+
+        if (!mw.full_dirty) {
+            if (mw.last_reticle_dirty) mw.pending_dirty.push_back(*mw.last_reticle_dirty);
+            if (mw.last_loupe_dirty) mw.pending_dirty.push_back(*mw.last_loupe_dirty);
+            if (lr.reticle) mw.pending_dirty.push_back(*lr.reticle);
+            if (lr.card) mw.pending_dirty.push_back(*lr.card);
+            if (mw.last_crosshair_v_dirty) mw.pending_dirty.push_back(*mw.last_crosshair_v_dirty);
+            if (mw.last_crosshair_h_dirty) mw.pending_dirty.push_back(*mw.last_crosshair_h_dirty);
+            if (lr.crosshair_v) mw.pending_dirty.push_back(*lr.crosshair_v);
+            if (lr.crosshair_h) mw.pending_dirty.push_back(*lr.crosshair_h);
+            const bool hint_changed = (lr.hint.has_value() != mw.last_hint_dirty.has_value()) ||
+                                      (lr.hint && mw.last_hint_dirty && !rect_equal(*lr.hint, *mw.last_hint_dirty));
+            if (hint_changed) {
+                if (mw.last_hint_dirty) mw.pending_dirty.push_back(*mw.last_hint_dirty);
+                if (lr.hint) mw.pending_dirty.push_back(*lr.hint);
+            }
+        }
+        mw.needs_present = true;
+    }
+
+    void on_vsync_keepalive() {
+        vsync_pending_.store(false, std::memory_order_release);
+        if (monitors_.empty()) return;
+
+        if (loupe_dirty_) {
+            loupe_dirty_ = false;
+            for (const auto& m : monitors_) {
+                queue_loupe_dirty_rects(*m);
+            }
+        }
+
+        const MonitorWindow* cursor_mw = monitors_[0].get();
+        for (const auto& m : monitors_) {
+            if (rect_contains_pt(m->info.rect, cursor_vpt_)) {
+                cursor_mw = m.get();
+                break;
+            }
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& m : monitors_) {
+            if (!m->target.ready()) continue;
+            const bool is_cursor_mon = (m.get() == cursor_mw);
+            if (!m->needs_present && !is_cursor_mon) continue;
+
+            const uint32_t hz = std::max(m->refresh_hz, 30u);
+            const auto period_us = static_cast<int64_t>(1'000'000u / hz);
+            const int64_t min_gap_us = (hz >= pacer_hz_) ? (period_us / 2) : ((period_us * 95) / 100);
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - m->last_present_tp).count();
+            if (m->last_present_tp.time_since_epoch().count() != 0 && elapsed_us < min_gap_us) {
+                continue;
+            }
+
+            if (!m->needs_present) {
+                m->pending_dirty.push_back(D2D1::RectF(0.0f, 0.0f, 1.0f, 1.0f));
+            }
+            render_monitor(*m, false);
+        }
+    }
+
     [[nodiscard]] LoupeRects compute_loupe_rects(const MonitorWindow& mw) const noexcept {
         LoupeRects out;
         const D2D1_SIZE_F sz = mw.target.size();
@@ -886,7 +1116,9 @@ private:
             draw_monitor(mw, cv, show_toolbar);
         });
         if (ok) {
+            mw.last_present_tp = std::chrono::steady_clock::now();
             mw.full_dirty = false;
+            mw.needs_present = false;
             mw.pending_dirty.clear();
             mw.last_tooltip_dirty = curr_tip_dirty;
             mw.last_tooltip_revision = curr_tip_dirty ? tooltip_.revision : 0;
@@ -2248,7 +2480,7 @@ private:
         }
         if (mode_ == OverlayMode::ColorPicker) {
             update_cursor(mw, vpt, nullptr);
-            render_loupe_monitors();
+            schedule_loupe_monitors();
             return;
         }
         const bool snap_on = is_snap_active();
@@ -2258,14 +2490,14 @@ private:
             update_picker_sv(to_local_dip(mw, lp));
             mw.pending_dirty.push_back(inset(picker_panel_rect_, -14.0f, -14.0f));
             mw.pending_dirty.push_back(inset(color_picker_anchor_, -4.0f, -4.0f));
-            render_monitor(mw, false);
+            schedule_monitor(mw, false);
             return;
         }
         if (drag_kind_ == DragKind::PickingHue) {
             update_picker_hue(to_local_dip(mw, lp));
             mw.pending_dirty.push_back(inset(picker_panel_rect_, -14.0f, -14.0f));
             mw.pending_dirty.push_back(inset(color_picker_anchor_, -4.0f, -4.0f));
-            render_monitor(mw, false);
+            schedule_monitor(mw, false);
             return;
         }
 
@@ -2317,7 +2549,7 @@ private:
             TRACKMOUSEEVENT tme{.cbSize = sizeof(tme), .dwFlags = TME_LEAVE, .hwndTrack = mw.hwnd};
             TrackMouseEvent(&tme);
             if (snap_changed) {
-                render_all();
+                schedule_all();
             } else {
                 if (hover_changed) {
                     queue_hit_dirty(mw, old_id, old_idx, mw.pending_dirty);
@@ -2328,14 +2560,14 @@ private:
                 }
                 if (prev_tip_mw && prev_tip_mw != &mw) {
                     queue_hit_dirty(*prev_tip_mw, old_id, old_idx, prev_tip_mw->pending_dirty);
-                    render_monitor(*prev_tip_mw, false);
+                    schedule_monitor(*prev_tip_mw, false);
                 }
                 if (annotation_dropper_active_ || sh_.settings.region_show_magnifier || sh_.settings.region_show_crosshairs) {
-                    render_loupe_monitors();
+                    schedule_loupe_monitors();
                 } else if (hover_changed || mon_changed || changed_handles != 0u) {
                     for (const auto& m : monitors_) {
                         if (!m->pending_dirty.empty() || ((hover_changed || mon_changed) && m.get() == &mw)) {
-                            render_monitor(*m, false);
+                            schedule_monitor(*m, false);
                         }
                     }
                 }
@@ -2360,7 +2592,7 @@ private:
                     const float max_x = std::max({p_anchor.x, prev.x, pt.x}) + pad;
                     const float min_y = std::min({p_anchor.y, prev.y, pt.y}) - pad;
                     const float max_y = std::max({p_anchor.y, prev.y, pt.y}) + pad;
-                    render_vrect_dirty(RECT{
+                    schedule_vrect_dirty(RECT{
                         .left = static_cast<LONG>(std::floor(min_x)),
                         .top = static_cast<LONG>(std::floor(min_y)),
                         .right = static_cast<LONG>(std::ceil(max_x)),
@@ -2382,7 +2614,7 @@ private:
                     dirty.bottom = std::max(dirty.bottom, active_ann_prev_vrect_->bottom);
                 }
                 active_ann_prev_vrect_ = cur_b;
-                render_vrect_dirty(dirty);
+                schedule_vrect_dirty(dirty);
             }
             return;
         }
@@ -2406,9 +2638,9 @@ private:
                     .right = std::max(drag_start_.x, cx),
                     .bottom = std::max(drag_start_.y, cy),
                 };
-                render_all();
+                schedule_all();
             } else if (sh_.settings.region_show_magnifier || sh_.settings.region_show_crosshairs) {
-                render_loupe_monitors();
+                schedule_loupe_monitors();
             }
             return;
         }
@@ -2435,7 +2667,7 @@ private:
                 }
             }
             selection_ = {.left = nl, .top = nt, .right = nl + w, .bottom = nt + h};
-            render_all();
+            schedule_all();
             return;
         }
 
@@ -2462,7 +2694,7 @@ private:
         };
         if (selection_.right - selection_.left < 8) selection_.right = selection_.left + 8;
         if (selection_.bottom - selection_.top < 8) selection_.bottom = selection_.top + 8;
-        render_all();
+        schedule_all();
     }
 
     void on_snap_modifier_changed() {
@@ -2636,6 +2868,9 @@ private:
     LRESULT handle(MonitorWindow& mw, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
             case WM_ERASEBKGND: return 1;
+            case WM_OVERLAY_VSYNC:
+                on_vsync_keepalive();
+                return 0;
             case WM_PAINT:
                 render_monitor(mw, true);
                 ValidateRect(hwnd, nullptr);
@@ -2835,6 +3070,13 @@ private:
     HCURSOR cursor_ns_ = nullptr;
     HCURSOR cursor_we_ = nullptr;
     HCURSOR current_cursor_ = nullptr;
+
+    std::thread vsync_thread_;
+    HANDLE vsync_stop_event_ = nullptr;
+    std::atomic<bool> vsync_stop_{false};
+    std::atomic<bool> vsync_pending_{false};
+    uint32_t pacer_hz_ = 60u;
+    bool loupe_dirty_ = false;
 };
 
 } // namespace capusy::ui
