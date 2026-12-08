@@ -775,11 +775,14 @@ private:
         stop_vsync_pacer();
         if (!notify_hwnd || monitors_.empty()) return;
 
-        uint32_t max_hz = 60u;
+        uint32_t init_hz = monitors_[0]->refresh_hz;
         for (const auto& m : monitors_) {
-            max_hz = std::max(max_hz, m->refresh_hz);
+            if (rect_contains_pt(m->info.rect, cursor_vpt_)) {
+                init_hz = m->refresh_hz;
+                break;
+            }
         }
-        pacer_hz_ = max_hz;
+        pacer_hz_.store(std::max(init_hz, 30u), std::memory_order_release);
 
         vsync_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!vsync_stop_event_) return;
@@ -797,14 +800,20 @@ private:
         vsync_stop_.store(false, std::memory_order_release);
         vsync_pending_.store(false, std::memory_order_release);
         const HANDLE stop_ev = vsync_stop_event_;
-        const auto period = std::chrono::nanoseconds(1'000'000'000LL / std::max(max_hz, 60u));
         try {
-            vsync_thread_ = std::thread([this, notify_hwnd, stop_ev, timer, period] {
+            vsync_thread_ = std::thread([this, notify_hwnd, stop_ev, timer] {
                 const std::array<HANDLE, 2> handles = {stop_ev, timer};
+                uint32_t last_hz = std::max(pacer_hz_.load(std::memory_order_acquire), 30u);
+                auto period = std::chrono::nanoseconds(1'000'000'000LL / last_hz);
                 auto next_tick = std::chrono::steady_clock::now() + period;
                 while (!vsync_stop_.load(std::memory_order_acquire)) {
+                    const uint32_t cur_hz = std::max(pacer_hz_.load(std::memory_order_acquire), 30u);
                     const auto now = std::chrono::steady_clock::now();
-                    if (next_tick <= now) {
+                    if (cur_hz != last_hz) {
+                        last_hz = cur_hz;
+                        period = std::chrono::nanoseconds(1'000'000'000LL / cur_hz);
+                        next_tick = now + period;
+                    } else if (next_tick <= now) {
                         next_tick = now + period;
                     }
                     const auto rem_100ns = std::max<int64_t>(
@@ -951,9 +960,11 @@ private:
                 break;
             }
         }
+        const uint32_t active_hz = std::max(cursor_mw->refresh_hz, 30u);
+        pacer_hz_.store(active_hz, std::memory_order_release);
 
         const auto now = std::chrono::steady_clock::now();
-        const auto pacer_period_us = static_cast<int64_t>(1'000'000u / std::max(pacer_hz_, 30u));
+        const auto pacer_period_us = static_cast<int64_t>(1'000'000u / active_hz);
         for (const auto& m : monitors_) {
             if (!m->target.ready()) continue;
             const bool is_cursor_mon = (m.get() == cursor_mw);
@@ -2474,6 +2485,7 @@ private:
     void on_mouse_move(MonitorWindow& mw, LPARAM lp) {
         const POINT vpt = to_virtual_px(mw, lp);
         cursor_vpt_ = vpt;
+        pacer_hz_.store(std::max(mw.refresh_hz, 30u), std::memory_order_release);
         if (mode_ == OverlayMode::RecordMonitor) {
             update_cursor(mw, vpt, nullptr);
             if (hovered_monitor_idx_ != mw.index) {
@@ -3081,7 +3093,7 @@ private:
     HANDLE vsync_stop_event_ = nullptr;
     std::atomic<bool> vsync_stop_{false};
     std::atomic<bool> vsync_pending_{false};
-    uint32_t pacer_hz_ = 60u;
+    std::atomic<uint32_t> pacer_hz_{60u};
     bool loupe_dirty_ = false;
 };
 
