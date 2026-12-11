@@ -403,8 +403,10 @@ public:
                          SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
         if (primary_or_cursor_hwnd) {
-            SetForegroundWindow(primary_or_cursor_hwnd);
-            SetFocus(primary_or_cursor_hwnd);
+            force_foreground_window(primary_or_cursor_hwnd);
+            if (RegisterHotKey(primary_or_cursor_hwnd, HOTKEY_ESCAPE, MOD_NOREPEAT, VK_ESCAPE)) {
+                esc_hotkey_hwnd_ = primary_or_cursor_hwnd;
+            }
             start_vsync_pacer(primary_or_cursor_hwnd);
         }
         return true;
@@ -412,6 +414,10 @@ public:
 
     void cancel() noexcept {
         stop_vsync_pacer();
+        if (esc_hotkey_hwnd_) {
+            UnregisterHotKey(esc_hotkey_hwnd_, HOTKEY_ESCAPE);
+            esc_hotkey_hwnd_ = nullptr;
+        }
         if (monitors_.empty() && !capture_) return;
         const bool was_active = !monitors_.empty();
         if (GetCapture() != nullptr) {
@@ -486,6 +492,29 @@ public:
 private:
     static constexpr UINT_PTR TIMER_TOOLTIP = 1;
     static constexpr UINT_PTR TIMER_TOOLTIP_ANIM = 2;
+    static constexpr int HOTKEY_ESCAPE = 1;
+
+    static void force_foreground_window(HWND hwnd) noexcept {
+        if (!hwnd) return;
+        if (SetForegroundWindow(hwnd)) {
+            SetFocus(hwnd);
+            return;
+        }
+        const HWND fg = GetForegroundWindow();
+        if (fg && !IsHungAppWindow(fg)) {
+            const DWORD fg_tid = GetWindowThreadProcessId(fg, nullptr);
+            const DWORD cur_tid = GetCurrentThreadId();
+            const bool attached = (fg_tid != 0u && fg_tid != cur_tid) && (AttachThreadInput(cur_tid, fg_tid, TRUE) != 0);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            if (attached) {
+                AttachThreadInput(cur_tid, fg_tid, FALSE);
+            }
+            return;
+        }
+        SetFocus(hwnd);
+    }
 
     enum HitId : uint8_t {
         IdNone = 0,
@@ -2875,6 +2904,10 @@ private:
         }
         if (auto* mw = reinterpret_cast<MonitorWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
             if (msg == WM_NCDESTROY) {
+                if (mw->owner && mw->owner->esc_hotkey_hwnd_ == hwnd) {
+                    UnregisterHotKey(hwnd, HOTKEY_ESCAPE);
+                    mw->owner->esc_hotkey_hwnd_ = nullptr;
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
@@ -2885,6 +2918,9 @@ private:
 
     LRESULT handle(MonitorWindow& mw, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
+            case WM_CLOSE:
+                cancel();
+                return 0;
             case WM_ERASEBKGND: return 1;
             case WM_OVERLAY_VSYNC:
                 on_vsync_keepalive();
@@ -2991,6 +3027,14 @@ private:
                 }
                 return 0;
             }
+            case WM_HOTKEY:
+                if (static_cast<int>(wp) == HOTKEY_ESCAPE) {
+                    const bool tip_vis = dismiss_tooltip();
+                    on_key_down(VK_ESCAPE);
+                    if (tip_vis && active()) render_monitor(mw);
+                    return 0;
+                }
+                break;
             case WM_KEYDOWN: {
                 if (wp == VK_SHIFT) {
                     if ((static_cast<uint32_t>(lp) & (1u << 30u)) == 0u) {
@@ -3075,6 +3119,7 @@ private:
 
     int hover_id_ = IdNone;
     int hover_idx_ = 0;
+    HWND esc_hotkey_hwnd_ = nullptr;
     HWND tooltip_hwnd_ = nullptr;
     HoverTooltip tooltip_;
     std::chrono::steady_clock::time_point last_tooltip_anim_{};
