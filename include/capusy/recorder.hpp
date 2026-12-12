@@ -41,7 +41,7 @@ struct RecordingConfig {
     uint32_t bitrate_mbps = 12;
     uint32_t quality = 80;
     uint32_t scale_pct = 100;
-    uint32_t keyframe_s = 2;
+    uint32_t keyframe_s = RECORD_KEYFRAME_AUTO;
     bool hw_accel = true;
     bool fragmented_mp4 = false;
     uint32_t audio_bitrate_kbps = 192;

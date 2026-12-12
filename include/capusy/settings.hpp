@@ -53,7 +53,7 @@ struct Settings {
     uint32_t record_bitrate_mbps = 12;         // 1 .. 50 Mbps (VBR/CBR)
     uint32_t record_quality = 80;              // 10 .. 100 (Quality mode)
     uint32_t record_scale_pct = 100;           // 25 .. 100% resolution scale
-    uint32_t record_keyframe_s = 2;            // 0 = Auto (encoder default), or 1 .. 10 seconds keyframe interval
+    uint32_t record_keyframe_s = RECORD_KEYFRAME_AUTO; // 0 = Auto (encoder default), or 1 .. 10 seconds keyframe interval
     bool record_hw_accel = true;               // Prefer GPU hardware encoder MFTs
     bool record_fragmented_mp4 = false;        // Crash-safe fragmented MP4 container
     uint32_t record_audio_bitrate_kbps = 192;  // 96, 128, 160, 192 kbps
