@@ -84,6 +84,18 @@ public:
 
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
     [[nodiscard]] bool visible() const noexcept { return hwnd_ != nullptr && IsWindowVisible(hwnd_) != FALSE; }
+    [[nodiscard]] bool wants_vsync_frame() const noexcept {
+        return window_can_render_live(visible(), minimized_) && anim_active_;
+    }
+
+    void present_vsync_frame(bool use_vsync) {
+        if (!wants_vsync_frame()) return;
+        const bool presented = render(false, !use_vsync);
+        if (hwnd_) ValidateRect(hwnd_, nullptr);
+        if (use_vsync && !presented && wants_vsync_frame()) {
+            (void)DwmFlush();
+        }
+    }
 
     void show(int tab = -1) {
         const bool was_visible = visible();
@@ -488,7 +500,7 @@ private:
         if (!window_can_render_live(visible(), minimized_)) return;
         if (!anim_active_) last_anim_ = std::chrono::steady_clock::now();
         anim_active_ = true;
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        if (hwnd_) (void)PostMessageW(hwnd_, WM_NULL, 0, 0);
     }
 
     void queue_hit_dirty(std::vector<D2D1_RECT_F>& out, int id, int idx, bool& full_dirty) const {
@@ -719,10 +731,10 @@ private:
         return std::max(0.0f, content_h_ - view_h);
     }
 
-    void render(bool allow_hidden = false) {
-        if ((!allow_hidden && !window_can_render_live(visible(), minimized_)) || rendering_) return;
+    bool render(bool allow_hidden = false, bool force_immediate = false) {
+        if ((!allow_hidden && !window_can_render_live(visible(), minimized_)) || rendering_) return false;
         if (!target_.ready()) {
-            if (!sh_.gfx.ensure_device(hwnd_) || !target_.rebuild()) return;
+            if (!sh_.gfx.ensure_device(hwnd_) || !target_.rebuild()) return false;
             full_dirty_ = true;
         }
         rendering_ = true;
@@ -768,7 +780,8 @@ private:
         }
 
         const bool request_full = std::exchange(full_dirty_, false);
-        const auto mode = in_sizemove_ ? WindowTarget::PresentMode::Immediate : WindowTarget::PresentMode::Vsync;
+        const bool will_present = request_full || !dirty_dips_scratch_.empty();
+        const auto mode = (in_sizemove_ || force_immediate) ? WindowTarget::PresentMode::Immediate : WindowTarget::PresentMode::Vsync;
         const bool ok = target_.render_frame(request_full, dirty_dips_scratch_, mode, [&](std::optional<D2D1_RECT_F> clip, bool full_frame) {
             if (full_frame) {
                 hits_.clear();
@@ -784,7 +797,9 @@ private:
         anim_active_ = window_can_render_live(visible(), minimized_) && anim;
         if (!ok) {
             recover_gpu();
+            return false;
         }
+        return will_present;
     }
 
     void draw(Canvas& cv) {
@@ -3146,15 +3161,8 @@ private:
             case WM_PAINT: {
                 PAINTSTRUCT ps;
                 BeginPaint(hwnd, &ps);
-                render();
+                (void)render();
                 EndPaint(hwnd, &ps);
-                if (window_can_render_live(visible(), minimized_) && anim_active_) {
-                    MSG m;
-                    while (PeekMessageW(&m, nullptr, WM_TIMER, WM_TIMER, PM_REMOVE)) {
-                        DispatchMessageW(&m);
-                    }
-                    if (window_can_render_live(visible(), minimized_) && anim_active_) InvalidateRect(hwnd, nullptr, FALSE);
-                }
                 return 0;
             }
             case DM_POINTERHITTEST:
