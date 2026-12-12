@@ -3095,9 +3095,11 @@ private:
             case WM_CLOSE: hide(); return 0;
             case WM_ENTERSIZEMOVE:
                 in_sizemove_ = true;
+                if (sh_.on_modal_sizemove) sh_.on_modal_sizemove(true);
                 return 0;
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
+                if (sh_.on_modal_sizemove) sh_.on_modal_sizemove(false);
                 ensure_window_on_screen(hwnd);
                 if (sh_.gfx.adapter_stale(hwnd)) {
                     recover_gpu();

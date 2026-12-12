@@ -65,6 +65,7 @@ struct Shared {
     std::function<void()> on_visibility_changed;
     std::function<void()> on_history_changed;
     std::function<void()> on_redraw_all;
+    std::function<void(bool)> on_modal_sizemove;
     std::function<void(std::wstring_view)> on_update_balloon;
 
     void call(std::function<void()> fn) {

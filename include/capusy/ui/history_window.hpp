@@ -75,6 +75,13 @@ public:
         }
     }
 
+    void set_modal_sizemove(bool active) noexcept {
+        modal_sizemove_ = active;
+        if (hwnd_ && video_.active() && (video_.is_playing() || video_.needs_timer())) {
+            start_video_timer();
+        }
+    }
+
     void show() {
         const bool was_visible = visible();
         if (!hwnd_ && !ensure_hwnd()) return;
@@ -1080,7 +1087,7 @@ private:
 
     void start_video_timer() noexcept {
         if (!hwnd_) return;
-        if (video_.is_playing() && window_can_render_live(visible(), minimized_)) {
+        if (video_.is_playing() && !modal_sizemove_ && window_can_render_live(visible(), minimized_)) {
             KillTimer(hwnd_, TIMER_VIDEO);
             start_anim();
         } else {
@@ -2408,9 +2415,11 @@ private:
                 return 0;
             case WM_ENTERSIZEMOVE:
                 in_sizemove_ = true;
+                set_modal_sizemove(true);
                 return 0;
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
+                set_modal_sizemove(false);
                 ensure_window_on_screen(hwnd);
                 if (sh_.gfx.adapter_stale(hwnd)) {
                     recover_gpu();
@@ -2504,7 +2513,12 @@ private:
                     if (!window_can_render_live(visible(), minimized_) || !video_.active()) {
                         KillTimer(hwnd, TIMER_VIDEO);
                     } else if (video_.is_playing()) {
-                        start_video_timer();
+                        if (modal_sizemove_) {
+                            (void)render(false, true);
+                            ValidateRect(hwnd, nullptr);
+                        } else {
+                            start_video_timer();
+                        }
                     } else if (target_.ready()) {
                         const auto st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
                         if (st == MediaTickStatus::FrameReady) {
@@ -2680,6 +2694,7 @@ private:
     bool dragging_scroll_ = false;
     bool dragging_pv_pan_ = false;
     bool in_sizemove_ = false;
+    bool modal_sizemove_ = false;
     bool minimized_ = false;
     float scroll_drag_offset_ = 0.0f;
     float pv_zoom_ = 1.0f;

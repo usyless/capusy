@@ -229,6 +229,9 @@ private:
             if (history_win_ && history_win_->visible()) history_win_->invalidate();
             if (settings_win_ && settings_win_->visible()) settings_win_->sync_and_invalidate();
         };
+        sh_.on_modal_sizemove = [this](bool active) {
+            if (history_win_) history_win_->set_modal_sizemove(active);
+        };
         sh_.on_update_balloon = [this](std::wstring_view ver_label) {
             balloon_target_tab_ = SettingsWindow::TAB_ABOUT;
             show_balloon(ulp::str::concat_strings(L"Update available: capusy ", ver_label, L". Click to open Settings -> About."), NIIF_INFO);
