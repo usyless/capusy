@@ -10,6 +10,7 @@
 
 #include <usylibpp/ui/drag_drop.hpp>
 #include <usylibpp/ui/system_events.hpp>
+#include <usylibpp/ui/vsync_loop.hpp>
 
 #include <atomic>
 #include <condition_variable>

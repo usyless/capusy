@@ -67,12 +67,11 @@ public:
     }
 
     void present_vsync_frame(bool use_vsync) {
-        if (!wants_vsync_frame()) return;
-        const bool presented = render(false, !use_vsync);
-        if (hwnd_) ValidateRect(hwnd_, nullptr);
-        if (use_vsync && !presented && wants_vsync_frame()) {
-            (void)DwmFlush();
-        }
+        usylibpp::ui::present_vsync_window(
+            hwnd_,
+            use_vsync,
+            [this] noexcept { return wants_vsync_frame(); },
+            [this](bool vsync) { return render(false, !vsync); });
     }
 
     void set_modal_sizemove(bool active) noexcept {
@@ -1061,7 +1060,7 @@ private:
         if (!window_can_render_live(visible(), minimized_)) return;
         if (!anim_active_) last_anim_ = std::chrono::steady_clock::now();
         anim_active_ = true;
-        if (hwnd_) (void)PostMessageW(hwnd_, WM_NULL, 0, 0);
+        usylibpp::ui::wake_vsync_loop(hwnd_);
     }
 
     void queue_hover_dirty(std::vector<D2D1_RECT_F>& out, int id, int idx, bool& full_dirty) const {

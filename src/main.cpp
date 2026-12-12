@@ -123,34 +123,7 @@ public:
     }
 
     int run() {
-        MSG msg{};
-        for (;;) {
-            const bool hist_anim = history_win_ && history_win_->wants_vsync_frame();
-            const bool sett_anim = settings_win_ && settings_win_->wants_vsync_frame();
-            if (hist_anim || sett_anim) {
-                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                    if (msg.message == WM_QUIT) return static_cast<int>(msg.wParam);
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-                const bool h_now = history_win_ && history_win_->wants_vsync_frame();
-                const bool s_now = settings_win_ && settings_win_->wants_vsync_frame();
-                if (h_now && s_now) {
-                    // Present the first window immediately (flip-model, tear-free) and pace both on a single VSync.
-                    settings_win_->present_vsync_frame(false);
-                    history_win_->present_vsync_frame(true);
-                } else if (h_now) {
-                    history_win_->present_vsync_frame(true);
-                } else if (s_now) {
-                    settings_win_->present_vsync_frame(true);
-                }
-            } else {
-                const BOOL r = GetMessageW(&msg, nullptr, 0, 0);
-                if (r <= 0) return (r == 0) ? static_cast<int>(msg.wParam) : 0;
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
+        return usylibpp::ui::run_vsync_message_loop(settings_win_, history_win_);
     }
 
     void shutdown() {
