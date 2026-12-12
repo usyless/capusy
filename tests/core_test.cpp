@@ -542,7 +542,12 @@ static void test_recording_logic() {
     CHECK(parse_video_codec("h264") == VideoCodec::H264);
     CHECK(parse_video_codec("hevc") == VideoCodec::Hevc);
     CHECK(parse_video_codec("H.265") == VideoCodec::Hevc);
+    CHECK(parse_video_codec("av1") == VideoCodec::Av1);
+    CHECK(parse_video_codec("AV01") == VideoCodec::Av1);
     CHECK(parse_video_codec("invalid") == VideoCodec::H264);
+    CHECK(video_codec_key(VideoCodec::Av1) == "av1");
+    CHECK(video_codec_label(VideoCodec::Av1) == L"AV1");
+    CHECK(video_codec_short_label(VideoCodec::Av1) == L"AV1");
 
     CHECK(parse_h264_profile("baseline") == H264Profile::Baseline);
     CHECK(parse_h264_profile("main") == H264Profile::Main);
@@ -556,10 +561,20 @@ static void test_recording_logic() {
 
     CHECK(clamp_record_fps(1) == RECORD_FPS_MIN);
     CHECK(clamp_record_fps(24) == 24u);
-    CHECK(clamp_record_fps(120) == RECORD_FPS_MAX);
+    CHECK(clamp_record_fps(144) == 144u);
+    CHECK(clamp_record_fps(500) == RECORD_FPS_MAX);
     CHECK(effective_record_fps(60, RecordFormat::Mp4) == 60u);
+    CHECK(effective_record_fps(120, RecordFormat::Mp4) == 120u);
     CHECK(effective_record_fps(60, RecordFormat::Gif) == RECORD_GIF_FPS_MAX);
     CHECK(effective_record_fps(15, RecordFormat::Gif) == 15u);
+
+    CHECK(parse_custom_fps_input(L"48", RecordFormat::Mp4) == 48u);
+    CHECK(parse_custom_fps_input(L" 144 ", RecordFormat::Mp4) == 144u);
+    CHECK(parse_custom_fps_input(L"999", RecordFormat::Mp4) == RECORD_FPS_MAX);
+    CHECK(parse_custom_fps_input(L"1", RecordFormat::Mp4) == RECORD_FPS_MIN);
+    CHECK(parse_custom_fps_input(L"60", RecordFormat::Gif) == RECORD_GIF_FPS_MAX);
+    CHECK(!parse_custom_fps_input(L"", RecordFormat::Mp4).has_value());
+    CHECK(!parse_custom_fps_input(L"60fps", RecordFormat::Mp4).has_value());
 
     CHECK(clamp_record_bitrate_mbps(0) == 1u);
     CHECK(clamp_record_bitrate_mbps(15) == 15u);
@@ -570,7 +585,8 @@ static void test_recording_logic() {
     CHECK(clamp_record_scale_pct(10) == 25u);
     CHECK(clamp_record_scale_pct(75) == 75u);
     CHECK(clamp_record_scale_pct(200) == 100u);
-    CHECK(clamp_record_keyframe_s(0) == 1u);
+    CHECK(clamp_record_keyframe_s(0) == RECORD_KEYFRAME_AUTO);
+    CHECK(clamp_record_keyframe_s(1) == 1u);
     CHECK(clamp_record_keyframe_s(5) == 5u);
     CHECK(clamp_record_keyframe_s(30) == 10u);
 
@@ -610,6 +626,7 @@ static void test_recording_logic() {
     // Spec summary formatting
     CHECK(format_recording_spec_summary(RecordFormat::Mp4, VideoCodec::H264, RateControlMode::Vbr, 30, 12, 80, 100, 256) == L"MP4 • H.264 • 30 FPS • 12M");
     CHECK(format_recording_spec_summary(RecordFormat::Mp4, VideoCodec::Hevc, RateControlMode::Quality, 60, 12, 85, 75, 256) == L"MP4 • HEVC • 60 FPS • Q85 • 75%");
+    CHECK(format_recording_spec_summary(RecordFormat::Mp4, VideoCodec::Av1, RateControlMode::Vbr, 120, 16, 80, 100, 256) == L"MP4 • AV1 • 120 FPS • 16M");
     CHECK(format_recording_spec_summary(RecordFormat::Wmv, VideoCodec::H264, RateControlMode::Cbr, 24, 8, 80, 100, 256) == L"WMV • 24 FPS • 8M");
     CHECK(format_recording_spec_summary(RecordFormat::Gif, VideoCodec::H264, RateControlMode::Vbr, 60, 12, 80, 50, 128) == L"GIF • 30 FPS • 128c • 50%");
 

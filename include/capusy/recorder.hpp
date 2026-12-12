@@ -69,9 +69,16 @@ struct RecordingResult {
     std::string error;
 };
 
-/// Probes whether Windows Media Foundation has at least one HEVC (H.265) video encoder MFT available.
+struct CodecEncoderSupport {
+    bool hardware = false;
+    bool software = false;
+    [[nodiscard]] constexpr bool any() const noexcept { return hardware || software; }
+};
+
+/// Probes whether Windows Media Foundation has hardware and/or software video encoder MFTs for `subtype`.
 /// Safe to call from STA (UI thread) or MTA (worker threads).
-[[nodiscard]] inline bool is_hevc_encoder_available(bool allow_hw = true) noexcept {
+[[nodiscard]] inline CodecEncoderSupport probe_video_encoder_support(const GUID& subtype) noexcept {
+    CodecEncoderSupport sup{};
     bool com_inited = false;
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (SUCCEEDED(com_hr)) com_inited = true;
@@ -79,29 +86,46 @@ struct RecordingResult {
         if (com_inited) CoUninitialize();
     });
 
-    if (FAILED(MFStartup(MF_VERSION))) return false;
+    if (FAILED(MFStartup(MF_VERSION))) return sup;
     const auto mf_guard = wil::scope_exit([] { MFShutdown(); });
 
     MFT_REGISTER_TYPE_INFO out_info{};
     out_info.guidMajorType = MFMediaType_Video;
-    out_info.guidSubtype = MFVideoFormat_HEVC;
+    out_info.guidSubtype = subtype;
 
-    DWORD flags = static_cast<DWORD>(MFT_ENUM_FLAG_SYNCMFT) | static_cast<DWORD>(MFT_ENUM_FLAG_ASYNCMFT) | static_cast<DWORD>(MFT_ENUM_FLAG_SORTANDFILTER);
-    if (allow_hw) flags |= static_cast<DWORD>(MFT_ENUM_FLAG_HARDWARE);
-
-    IMFActivate** activates = nullptr;
-    UINT32 count = 0;
-    const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &out_info, &activates, &count);
-    if (SUCCEEDED(hr) && activates) {
-        for (UINT32 i = 0; i < count; ++i) {
-            if (activates[i]) activates[i]->Release();
+    const auto has_mft = [&](DWORD flags) noexcept -> bool {
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &out_info, &activates, &count);
+        if (SUCCEEDED(hr) && activates) {
+            for (UINT32 i = 0; i < count; ++i) {
+                if (activates[i]) activates[i]->Release();
+            }
+            CoTaskMemFree(static_cast<void*>(activates));
         }
-        CoTaskMemFree(static_cast<void*>(activates));
-    }
-    return SUCCEEDED(hr) && count > 0;
+        return SUCCEEDED(hr) && count > 0;
+    };
+
+    sup.hardware = has_mft(static_cast<DWORD>(MFT_ENUM_FLAG_HARDWARE) | static_cast<DWORD>(MFT_ENUM_FLAG_SORTANDFILTER));
+    sup.software = has_mft(static_cast<DWORD>(MFT_ENUM_FLAG_SYNCMFT) | static_cast<DWORD>(MFT_ENUM_FLAG_ASYNCMFT) |
+                           static_cast<DWORD>(MFT_ENUM_FLAG_SORTANDFILTER));
+    return sup;
 }
 
-/// Native Windows Media Foundation (MP4 H.264/HEVC + AAC, WMV9 + WMA) and WIC Animated GIF region screen recorder.
+/// Probes whether Windows Media Foundation has at least one HEVC (H.265) video encoder MFT available.
+/// Safe to call from STA (UI thread) or MTA (worker threads).
+[[nodiscard]] inline bool is_hevc_encoder_available(bool allow_hw = true) noexcept {
+    const CodecEncoderSupport sup = probe_video_encoder_support(MFVideoFormat_HEVC);
+    return allow_hw ? sup.any() : sup.software;
+}
+
+/// Probes whether Windows Media Foundation has hardware and/or software AV1 video encoder MFTs available.
+/// Safe to call from STA (UI thread) or MTA (worker threads).
+[[nodiscard]] inline CodecEncoderSupport probe_av1_encoder_support() noexcept {
+    return probe_video_encoder_support(MFVideoFormat_AV1);
+}
+
+/// Native Windows Media Foundation (MP4 H.264/HEVC/AV1 + AAC, WMV9 + WMA) and WIC Animated GIF region screen recorder.
 /// Zero external binaries; captures video via Windows.Graphics.Capture + Direct3D 11 GPU pipeline (zero-copy DXGI NV12
 /// for hardware MP4 encoding, GPU-scaled staging readback for SW/WMV/GIF) and desktop/mic audio via WASAPI.
 class RegionRecorder {
@@ -248,7 +272,9 @@ private:
         } else {
             set_u32(CODECAPI_AVEncCommonMeanBitRate, bitrate);
         }
-        set_u32(CODECAPI_AVEncMPVGOPSize, std::max<uint32_t>(1u, fps * cfg.keyframe_s));
+        if (cfg.keyframe_s > RECORD_KEYFRAME_AUTO) {
+            set_u32(CODECAPI_AVEncMPVGOPSize, std::max<uint32_t>(1u, fps * cfg.keyframe_s));
+        }
     }
 
     static bool configure_video_stream(IMFSinkWriter* writer, uint32_t w, uint32_t h, uint32_t fps,
@@ -266,6 +292,8 @@ private:
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         if (cfg.format == RecordFormat::Wmv) {
             out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_WMV3);
+        } else if (effective_codec == VideoCodec::Av1) {
+            out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_AV1);
         } else if (effective_codec == VideoCodec::Hevc) {
             out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_HEVC);
         } else {
@@ -285,9 +313,15 @@ private:
         MFSetAttributeRatio(out_type.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
         if (FAILED(writer->AddStream(out_type.get(), &out_stream_idx))) {
-            err = (cfg.format == RecordFormat::Wmv)
-                ? "Failed to add WMV9 output stream"
-                : (effective_codec == VideoCodec::Hevc ? "Failed to add HEVC output stream" : "Failed to add H.264 output stream");
+            if (cfg.format == RecordFormat::Wmv) {
+                err = "Failed to add WMV9 output stream";
+            } else if (effective_codec == VideoCodec::Av1) {
+                err = "Failed to add AV1 output stream";
+            } else if (effective_codec == VideoCodec::Hevc) {
+                err = "Failed to add HEVC output stream";
+            } else {
+                err = "Failed to add H.264 output stream";
+            }
             return false;
         }
 
@@ -322,7 +356,9 @@ private:
             } else {
                 enc_params->SetUINT32(CODECAPI_AVEncCommonMeanBitRate, target_bitrate);
             }
-            enc_params->SetUINT32(CODECAPI_AVEncMPVGOPSize, std::max<uint32_t>(1u, fps * cfg.keyframe_s));
+            if (cfg.keyframe_s > RECORD_KEYFRAME_AUTO) {
+                enc_params->SetUINT32(CODECAPI_AVEncMPVGOPSize, std::max<uint32_t>(1u, fps * cfg.keyframe_s));
+            }
         }
 
         if (FAILED(writer->SetInputMediaType(out_stream_idx, in_type.get(), enc_params.get()))) {
@@ -571,14 +607,21 @@ private:
             return true;
         };
 
+        const auto try_codec_modes = [&](VideoCodec codec, bool with_audio) -> bool {
+            if (dxgi_nv12_ready && try_init_writer(codec, true, true, with_audio)) return true;
+            if (try_init_writer(codec, cfg.hw_accel, false, with_audio)) return true;
+            if (cfg.hw_accel && try_init_writer(codec, false, false, with_audio)) return true;
+            return false;
+        };
+
         const auto init_with_fallbacks = [&](bool with_audio) -> bool {
-            if (dxgi_nv12_ready && try_init_writer(cfg.codec, true, true, with_audio)) return true;
-            if (try_init_writer(cfg.codec, cfg.hw_accel, false, with_audio)) return true;
-            if (cfg.hw_accel && try_init_writer(cfg.codec, false, false, with_audio)) return true;
+            if (try_codec_modes(cfg.codec, with_audio)) return true;
+            if (cfg.format == RecordFormat::Mp4 && cfg.codec == VideoCodec::Av1) {
+                if (try_codec_modes(VideoCodec::Hevc, with_audio)) return true;
+                return try_codec_modes(VideoCodec::H264, with_audio);
+            }
             if (cfg.format == RecordFormat::Mp4 && cfg.codec == VideoCodec::Hevc) {
-                if (dxgi_nv12_ready && try_init_writer(VideoCodec::H264, true, true, with_audio)) return true;
-                if (try_init_writer(VideoCodec::H264, cfg.hw_accel, false, with_audio)) return true;
-                if (cfg.hw_accel && try_init_writer(VideoCodec::H264, false, false, with_audio)) return true;
+                return try_codec_modes(VideoCodec::H264, with_audio);
             }
             return false;
         };

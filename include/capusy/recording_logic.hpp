@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -19,6 +20,7 @@ enum class RecordFormat : uint8_t {
 enum class VideoCodec : uint8_t {
     H264 = 0,
     Hevc = 1,
+    Av1 = 2,
 };
 
 enum class H264Profile : uint8_t {
@@ -34,7 +36,7 @@ enum class RateControlMode : uint8_t {
 };
 
 inline constexpr uint32_t RECORD_FPS_MIN = 5u;
-inline constexpr uint32_t RECORD_FPS_MAX = 60u;
+inline constexpr uint32_t RECORD_FPS_MAX = 240u;
 inline constexpr uint32_t RECORD_GIF_FPS_MAX = 30u;
 inline constexpr uint32_t RECORD_BITRATE_MIN_MBPS = 1u;
 inline constexpr uint32_t RECORD_BITRATE_MAX_MBPS = 50u;
@@ -42,6 +44,7 @@ inline constexpr uint32_t RECORD_QUALITY_MIN = 10u;
 inline constexpr uint32_t RECORD_QUALITY_MAX = 100u;
 inline constexpr uint32_t RECORD_SCALE_MIN_PCT = 25u;
 inline constexpr uint32_t RECORD_SCALE_MAX_PCT = 100u;
+inline constexpr uint32_t RECORD_KEYFRAME_AUTO = 0u;
 inline constexpr uint32_t RECORD_KEYFRAME_MIN_S = 1u;
 inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
 
@@ -96,6 +99,9 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
 }
 
 [[nodiscard]] inline VideoCodec parse_video_codec(std::string_view s) noexcept {
+    if (s == "av1" || s == "AV1" || s == "av01" || s == "AV01") {
+        return VideoCodec::Av1;
+    }
     if (s == "hevc" || s == "HEVC" || s == "h265" || s == "H265" || s == "h.265" || s == "H.265") {
         return VideoCodec::Hevc;
     }
@@ -106,6 +112,7 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     switch (c) {
         case VideoCodec::H264: return "h264";
         case VideoCodec::Hevc: return "hevc";
+        case VideoCodec::Av1: return "av1";
     }
     return "h264";
 }
@@ -114,6 +121,7 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     switch (c) {
         case VideoCodec::H264: return L"H.264";
         case VideoCodec::Hevc: return L"HEVC (H.265)";
+        case VideoCodec::Av1: return L"AV1";
     }
     return L"H.264";
 }
@@ -122,6 +130,7 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     switch (c) {
         case VideoCodec::H264: return L"H.264";
         case VideoCodec::Hevc: return L"HEVC";
+        case VideoCodec::Av1: return L"AV1";
     }
     return L"H.264";
 }
@@ -183,6 +192,23 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     return std::clamp(fps, RECORD_FPS_MIN, hi);
 }
 
+/// Parses a user-entered custom frame rate string (e.g. `L"120"`) and clamps it to the valid range for `fmt`.
+/// Returns `std::nullopt` if empty or containing non-digit characters.
+[[nodiscard]] inline std::optional<uint32_t> parse_custom_fps_input(std::wstring_view raw, RecordFormat fmt) noexcept {
+    while (!raw.empty() && (raw.front() == L' ' || raw.front() == L'\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == L' ' || raw.back() == L'\t')) raw.remove_suffix(1);
+    if (raw.empty()) return std::nullopt;
+    uint32_t val = 0;
+    for (const wchar_t ch : raw) {
+        if (ch < L'0' || ch > L'9') return std::nullopt;
+        const auto digit = static_cast<uint32_t>(ch - L'0');
+        if (val <= 10000u) {
+            val = (val * 10u) + digit;
+        }
+    }
+    return effective_record_fps(val, fmt);
+}
+
 [[nodiscard]] inline uint32_t clamp_record_bitrate_mbps(uint32_t mbps) noexcept {
     return std::clamp(mbps, RECORD_BITRATE_MIN_MBPS, RECORD_BITRATE_MAX_MBPS);
 }
@@ -195,7 +221,9 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     return std::clamp(pct, RECORD_SCALE_MIN_PCT, RECORD_SCALE_MAX_PCT);
 }
 
+/// Clamps keyframe interval in seconds; `0` (`RECORD_KEYFRAME_AUTO`) means Auto / encoder default.
 [[nodiscard]] inline uint32_t clamp_record_keyframe_s(uint32_t seconds) noexcept {
+    if (seconds == RECORD_KEYFRAME_AUTO) return RECORD_KEYFRAME_AUTO;
     return std::clamp(seconds, RECORD_KEYFRAME_MIN_S, RECORD_KEYFRAME_MAX_S);
 }
 

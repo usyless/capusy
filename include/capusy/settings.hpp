@@ -46,14 +46,14 @@ struct Settings {
 
     // Region screen recording (Windows native Media Foundation MP4/WMV + WIC GIF)
     std::string record_format = "mp4";         // "mp4", "wmv", "gif"
-    std::string record_codec = "h264";         // "h264", "hevc" (MP4)
+    std::string record_codec = "h264";         // "h264", "hevc", "av1" (MP4)
     std::string record_h264_profile = "high";  // "baseline", "main", "high" (MP4 H.264)
     std::string record_rate_control = "vbr";   // "vbr", "quality", "cbr" (MP4/WMV)
-    uint32_t record_fps = 30;                  // 5 .. 60 (GIF effective max 30)
+    uint32_t record_fps = 30;                  // 5 .. 240 (GIF effective max 30)
     uint32_t record_bitrate_mbps = 12;         // 1 .. 50 Mbps (VBR/CBR)
     uint32_t record_quality = 80;              // 10 .. 100 (Quality mode)
     uint32_t record_scale_pct = 100;           // 25 .. 100% resolution scale
-    uint32_t record_keyframe_s = 2;            // 1 .. 10 seconds keyframe interval
+    uint32_t record_keyframe_s = 2;            // 0 = Auto (encoder default), or 1 .. 10 seconds keyframe interval
     bool record_hw_accel = true;               // Prefer GPU hardware encoder MFTs
     bool record_fragmented_mp4 = false;        // Crash-safe fragmented MP4 container
     uint32_t record_audio_bitrate_kbps = 192;  // 96, 128, 160, 192 kbps

@@ -3,6 +3,7 @@
 #include "canvas.hpp"
 #include "direct_manipulation.hpp"
 #include "shared.hpp"
+#include "textfield.hpp"
 #include "widgets.hpp"
 #include "window_bounds.hpp"
 #include "window_lifecycle.hpp"
@@ -68,6 +69,8 @@ public:
 
         cursor_arrow_ = LoadCursorW(nullptr, IDC_ARROW);
         cursor_hand_ = LoadCursorW(nullptr, IDC_HAND);
+        cursor_ibeam_ = LoadCursorW(nullptr, IDC_IBEAM);
+        fps_field_.placeholder = L"FPS";
         tab_anim_.snap(0.0f);
         sync_state(false);
         return true;
@@ -141,6 +144,9 @@ public:
 
         const HWND h = hwnd_;
         stop_recording_hotkey();
+        set_fps_focus(false, true);
+        fps_field_.clear_cached_layout();
+        KillTimer(h, TIMER_CARET);
         tooltip_.clear(h, TIMER_TOOLTIP, false);
         last_tooltip_dirty_.reset();
         raw_hover_id_ = IdNone;
@@ -230,6 +236,7 @@ private:
     static constexpr float CARD_GAP = 14.0f;
     static constexpr UINT WM_APP_RECORDED_KEY = WM_APP + 30;
     static constexpr UINT_PTR TIMER_TOOLTIP = 1;
+    static constexpr UINT_PTR TIMER_CARET = 2;
 
     bool ensure_hwnd() {
         if (hwnd_) return true;
@@ -309,12 +316,14 @@ private:
         IdRecFmtGif,
         IdRecCodecH264,
         IdRecCodecHevc,
+        IdRecCodecAv1,
         IdRecProfBase,
         IdRecProfMain,
         IdRecProfHigh,
         IdRecGifColors,
         IdToggleRecGifDither,
         IdRecFpsPreset,
+        IdRecFpsInput,
         IdSliderRecFps,
         IdRecScalePreset,
         IdSliderRecScale,
@@ -466,10 +475,12 @@ private:
         if (!animate) {
             desktop_devices_ = enumerate_audio_devices(AudioFlow::Render);
             mic_devices_ = enumerate_audio_devices(AudioFlow::Capture);
-            if (!hevc_probed_) {
+            if (!codecs_probed_) {
                 hevc_available_ = is_hevc_encoder_available(true);
-                hevc_probed_ = true;
+                av1_support_ = probe_av1_encoder_support();
+                codecs_probed_ = true;
             }
+            if (!fps_field_.focused) sync_fps_field();
         }
     }
 
@@ -535,6 +546,7 @@ private:
     }
 
     void recover_gpu() {
+        fps_field_.clear_cached_layout();
         target_.release();
         sh_.gfx.recover(hwnd_);
         invalidate();
@@ -878,12 +890,14 @@ private:
             case IdRecFmtGif:
             case IdRecCodecH264:
             case IdRecCodecHevc:
+            case IdRecCodecAv1:
             case IdRecProfBase:
             case IdRecProfMain:
             case IdRecProfHigh:
             case IdRecGifColors:
             case IdToggleRecGifDither:
             case IdRecFpsPreset:
+            case IdRecFpsInput:
             case IdSliderRecFps:
             case IdRecScalePreset:
             case IdSliderRecScale:
@@ -997,13 +1011,23 @@ private:
             case IdSliderToastSize: title = L"Adjust corner preview width (160–420 px)"; return true;
             case IdSliderToastTimeout: title = L"Adjust how long the corner preview stays visible (1–15 s)"; return true;
             case IdTestToast: title = L"Preview the corner thumbnail notification right now"; return true;
-            case IdRecFmtMp4: title = L"MP4 container with H.264/HEVC video and AAC audio (recommended)"; return true;
+            case IdRecFmtMp4: title = L"MP4 container with H.264/HEVC/AV1 video and AAC audio (recommended)"; return true;
             case IdRecFmtWmv: title = L"WMV container with Windows Media Video 9 and WMA audio"; return true;
             case IdRecFmtGif: title = L"Animated GIF via WIC (no audio, loops infinitely)"; return true;
             case IdRecCodecH264: title = L"H.264 (AVC) — universal playback compatibility"; return true;
             case IdRecCodecHevc:
                 title = L"HEVC (H.265) — smaller files at equivalent quality";
                 subtitle = hevc_available_ ? L"HEVC encoder detected on this PC" : L"No HEVC encoder detected — falls back to H.264";
+                return true;
+            case IdRecCodecAv1:
+                title = L"AV1 — highest compression efficiency (next-gen codec)";
+                if (av1_support_.hardware) {
+                    subtitle = L"Hardware AV1 encoder detected on this GPU";
+                } else if (av1_support_.software) {
+                    subtitle = L"Software AV1 encoder only (no GPU AV1 encode) — slower on CPU";
+                } else {
+                    subtitle = L"No AV1 encoder detected — falls back to HEVC / H.264";
+                }
                 return true;
             case IdRecProfBase: title = L"H.264 Baseline profile — maximum legacy compatibility"; return true;
             case IdRecProfMain: title = L"H.264 Main profile — balanced quality and compatibility"; return true;
@@ -1015,10 +1039,15 @@ private:
             case IdRecFpsPreset:
                 title = ulp::str::concat_strings(L"Set target frame rate to ", to_fixed_wstr<16>(idx), L" FPS");
                 return true;
+            case IdRecFpsInput:
+                title = (sh_.settings.resolved_record_format() == RecordFormat::Gif)
+                    ? L"Enter a custom GIF frame rate (5–30 FPS)"
+                    : L"Enter a custom video frame rate (5–240 FPS)";
+                return true;
             case IdSliderRecFps:
                 title = (sh_.settings.resolved_record_format() == RecordFormat::Gif)
                     ? L"Adjust GIF recording frame rate (5–30 FPS)"
-                    : L"Adjust video recording frame rate (5–60 FPS)";
+                    : L"Adjust video recording frame rate (5–240 FPS)";
                 return true;
             case IdRecScalePreset:
                 title = (idx == 100)
@@ -1035,7 +1064,12 @@ private:
             case IdSliderRecBitrate: title = L"Fine-tune target video bitrate (1–50 Mbps)"; return true;
             case IdSliderRecQuality: title = L"Adjust quality target (10–100; higher = sharper, larger files)"; return true;
             case IdRecKeyframe:
-                title = ulp::str::concat_strings(L"Insert a full keyframe every ", to_fixed_wstr<16>(idx), idx == 1 ? L" second" : L" seconds");
+                if (idx == 0) {
+                    title = L"Auto keyframe interval — lets the encoder decide dynamically";
+                    subtitle = L"Uses encoder defaults with adaptive / scene-change keyframes";
+                } else {
+                    title = ulp::str::concat_strings(L"Insert a full keyframe every ", to_fixed_wstr<16>(idx), idx == 1 ? L" second" : L" seconds");
+                }
                 return true;
             case IdToggleRecHwAccel: title = L"Prefer GPU hardware video encoding when available (disable to force software encoder)"; return true;
             case IdToggleRecFragMp4: title = L"Write fragmented MP4 (fMP4) chunks so recordings stay playable if interrupted"; return true;
@@ -1560,6 +1594,9 @@ private:
                 codec_row.add(124.0f, 32.0f, [&](D2D1_RECT_F r) {
                     draw_button(cv, hover_.alpha(IdRecCodecHevc), r, 0, L"HEVC (H.265)", IdRecCodecHevc, 0, codec == VideoCodec::Hevc ? 1 : 0);
                 });
+                codec_row.add(68.0f, 32.0f, [&](D2D1_RECT_F r) {
+                    draw_button(cv, hover_.alpha(IdRecCodecAv1), r, 0, L"AV1", IdRecCodecAv1, 0, codec == VideoCodec::Av1 ? 1 : 0);
+                });
                 if (codec == VideoCodec::H264) {
                     flow_text(cv, prof_row, L"H.264 profile:", Font::Body, cv.theme().on_surface, 130.0f, 32.0f);
                     prof_row.add(88.0f, 32.0f, [&](D2D1_RECT_F r) {
@@ -1571,8 +1608,16 @@ private:
                     prof_row.add(78.0f, 32.0f, [&](D2D1_RECT_F r) {
                         draw_button(cv, hover_.alpha(IdRecProfHigh), r, 0, L"High", IdRecProfHigh, 0, prof == H264Profile::High ? 1 : 0);
                     });
-                } else if (!hevc_available_) {
-                    format_note = L"No HEVC encoder detected on this PC — recordings will automatically fall back to H.264.";
+                } else if (codec == VideoCodec::Hevc) {
+                    if (!hevc_available_) {
+                        format_note = L"No HEVC encoder detected on this PC — recordings will automatically fall back to H.264.";
+                    }
+                } else if (codec == VideoCodec::Av1) {
+                    if (!av1_support_.any()) {
+                        format_note = L"No AV1 encoder detected on this PC — recordings will automatically fall back to HEVC or H.264.";
+                    } else if (!av1_support_.hardware) {
+                        format_note = L"No GPU hardware AV1 encoder detected — will use CPU software AV1 (slower) or fall back to HEVC/H.264 if unavailable.";
+                    }
                 }
             } else if (is_wmv) {
                 format_note = L"Windows Media Video 9 (WMV3) + WMA audio inside a native ASF/WMV container.";
@@ -1602,6 +1647,16 @@ private:
                                 std::cmp_equal(eff_fps, fp) ? 1 : 0);
                 });
             }
+            fps_row.add(96.0f, 32.0f, [&](D2D1_RECT_F r) {
+                fps_input_r_ = r;
+                const float ha = hover_.alpha(IdRecFpsInput);
+                draw_well(cv, r, 8.0f, true, fps_field_.focused, ha);
+                fps_text_r_ = D2D1::RectF(r.left + 10.0f, r.top + 6.0f, r.right - 36.0f, r.bottom - 6.0f);
+                fps_field_.draw(cv, fps_text_r_, Font::Small, cv.theme().on_surface, cv.theme().outline);
+                cv.text(L"FPS", D2D1::RectF(r.right - 34.0f, r.top, r.right - 8.0f, r.bottom), Font::Caption,
+                        cv.theme().on_surface_variant, Align::Right);
+                hits_.push_back({.r = r, .id = IdRecFpsInput, .index = 0});
+            });
 
             Flow scale_row{8.0f, 8.0f};
             flow_text(cv, scale_row, L"Resolution:", Font::Body, cv.theme().on_surface, 130.0f, 32.0f);
@@ -1642,10 +1697,15 @@ private:
                 }
 
                 flow_text(cv, kf_row, L"Keyframe every:", Font::Body, cv.theme().on_surface, 130.0f, 32.0f);
-                for (const int ks : {1, 2, 5, 10}) {
-                    FixedWString<16> klbl{to_fixed_wstr<8>(ks)};
-                    klbl.append(L" s");
-                    kf_row.add(64.0f, 32.0f, [&, ks, klbl](D2D1_RECT_F r) {
+                for (const int ks : {0, 1, 2, 5, 10}) {
+                    FixedWString<16> klbl;
+                    if (ks == 0) {
+                        klbl.assign(L"Auto");
+                    } else {
+                        klbl.assign(to_fixed_wstr<8>(ks));
+                        klbl.append(L" s");
+                    }
+                    kf_row.add(ks == 0 ? 72.0f : 64.0f, 32.0f, [&, ks, klbl](D2D1_RECT_F r) {
                         draw_button(cv, hover_.alpha(IdRecKeyframe, ks), r, 0, klbl, IdRecKeyframe, ks,
                                     std::cmp_equal(sh_.settings.record_keyframe_s, ks) ? 1 : 0);
                     });
@@ -2419,6 +2479,7 @@ private:
                 const auto hi = static_cast<float>(is_gif ? RECORD_GIF_FPS_MAX : RECORD_FPS_MAX);
                 const auto lo = static_cast<float>(RECORD_FPS_MIN);
                 sh_.settings.record_fps = clamp_record_fps(static_cast<uint32_t>(std::lround(lo + (k * (hi - lo)))));
+                if (!fps_field_.focused) sync_fps_field();
                 break;
             }
             case IdSliderRecScale: {
@@ -2445,7 +2506,7 @@ private:
                 return;
         }
         sh_.save();
-        if (r.right > r.left && r.bottom > r.top) {
+        if (slider_id != IdSliderRecFps && r.right > r.left && r.bottom > r.top) {
             invalidate_rect(D2D1::RectF(0.0f, r.top - 8.0f, target_.size().width, r.bottom + 8.0f));
         } else {
             invalidate();
@@ -2455,6 +2516,9 @@ private:
     void on_lbutton_down(LPARAM lp) {
         const D2D1_POINT_2F p = to_dip(lp);
         const Hit* h = hit_test(hits_, p);
+        if (fps_field_.focused && (!h || h->id != IdRecFpsInput)) {
+            set_fps_focus(false, true);
+        }
         if (!h) {
             open_audio_drop_ = AudioDropdown::None;
             stop_recording_hotkey();
@@ -2652,12 +2716,14 @@ private:
             case IdRecFmtMp4:
                 sh_.settings.record_format = "mp4";
                 sh_.save();
+                sync_fps_field();
                 scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
                 invalidate();
                 return;
             case IdRecFmtWmv:
                 sh_.settings.record_format = "wmv";
                 sh_.save();
+                sync_fps_field();
                 scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
                 invalidate();
                 return;
@@ -2665,11 +2731,13 @@ private:
                 open_audio_drop_ = AudioDropdown::None;
                 sh_.settings.record_format = "gif";
                 sh_.save();
+                sync_fps_field();
                 scroll_ = target_scroll_ = std::clamp(scroll_, 0.0f, max_scroll());
                 invalidate();
                 return;
             case IdRecCodecH264: sh_.settings.record_codec = "h264"; sh_.save(); invalidate(); return;
             case IdRecCodecHevc: sh_.settings.record_codec = "hevc"; sh_.save(); invalidate(); return;
+            case IdRecCodecAv1: sh_.settings.record_codec = "av1"; sh_.save(); invalidate(); return;
             case IdRecProfBase: sh_.settings.record_h264_profile = "baseline"; sh_.save(); invalidate(); return;
             case IdRecProfMain: sh_.settings.record_h264_profile = "main"; sh_.save(); invalidate(); return;
             case IdRecProfHigh: sh_.settings.record_h264_profile = "high"; sh_.save(); invalidate(); return;
@@ -2687,8 +2755,23 @@ private:
             case IdRecFpsPreset:
                 sh_.settings.record_fps = clamp_record_fps(static_cast<uint32_t>(std::max(0, h->index)));
                 sh_.save();
+                sync_fps_field();
                 invalidate();
                 return;
+            case IdRecFpsInput: {
+                if (!fps_field_.focused) {
+                    set_fps_focus(true);
+                    fps_field_.select_all();
+                } else if (target_.ready()) {
+                    std::vector<Hit> dummy;
+                    Canvas cv{target_, sh_.fonts, dummy, default_theme(), std::nullopt};
+                    fps_field_.click(cv, p.x, GetKeyState(VK_SHIFT) < 0);
+                }
+                dragging_fps_text_ = true;
+                SetCapture(hwnd_);
+                invalidate();
+                return;
+            }
             case IdRecScalePreset:
                 sh_.settings.record_scale_pct = clamp_record_scale_pct(static_cast<uint32_t>(std::max(0, h->index)));
                 sh_.save();
@@ -2819,7 +2902,94 @@ private:
         }
     }
 
+    void sync_fps_field() {
+        const uint32_t eff = effective_record_fps(sh_.settings.record_fps, sh_.settings.resolved_record_format());
+        fps_field_.set(std::wstring{to_fixed_wstr<8>(eff)});
+    }
+
+    void update_fps_caret_timer() noexcept {
+        if (!hwnd_) return;
+        const auto blink_ms = caret_blink_interval_ms(GetCaretBlinkTime());
+        const CaretDecision dec = caret_timer_decision(visible(), minimized_, false, window_active_, fps_field_.focused, blink_ms);
+        fps_field_.caret_on = dec.visible;
+        if (dec.run_timer && blink_ms) {
+            SetTimer(hwnd_, TIMER_CARET, *blink_ms, nullptr);
+        } else {
+            KillTimer(hwnd_, TIMER_CARET);
+        }
+    }
+
+    void sanitize_fps_field() {
+        std::wstring cleaned;
+        cleaned.reserve(3);
+        for (const wchar_t c : fps_field_.text) {
+            if (c >= L'0' && c <= L'9' && cleaned.size() < 3u) {
+                cleaned.push_back(c);
+            }
+        }
+        if (cleaned != fps_field_.text) {
+            fps_field_.set(std::move(cleaned));
+            fps_field_.move_end(false);
+        }
+    }
+
+    void commit_fps_field(bool save_and_invalidate = true) {
+        if (const auto parsed = parse_custom_fps_input(fps_field_.text, sh_.settings.resolved_record_format())) {
+            if (sh_.settings.record_fps != *parsed) {
+                sh_.settings.record_fps = *parsed;
+                sh_.save();
+            }
+        }
+        sync_fps_field();
+        if (save_and_invalidate) invalidate();
+    }
+
+    void set_fps_focus(bool focus, bool commit_on_blur = true) {
+        if (!focus && fps_field_.focused) {
+            if (commit_on_blur) {
+                commit_fps_field(false);
+            } else {
+                sync_fps_field();
+            }
+        }
+        fps_field_.focused = focus;
+        dragging_fps_text_ = false;
+        update_fps_caret_timer();
+        invalidate();
+    }
+
+    void on_char(wchar_t ch) {
+        if (!fps_field_.focused) return;
+        if (ch < L'0' || ch > L'9') return;
+        if (!fps_field_.has_selection() && fps_field_.text.size() >= 3u) return;
+        if (fps_field_.on_char(ch)) {
+            fps_field_.caret_on = true;
+            update_fps_caret_timer();
+            invalidate_rect(fps_input_r_);
+        }
+    }
+
     void on_key_down(UINT vk, std::optional<uint32_t> explicit_mods = std::nullopt) {
+        if (fps_field_.focused && !recording_action_) {
+            if (vk == VK_RETURN) {
+                commit_fps_field(true);
+                set_fps_focus(false, false);
+                return;
+            }
+            if (vk == VK_ESCAPE) {
+                set_fps_focus(false, false);
+                return;
+            }
+            bool handled = false;
+            const bool changed = fps_field_.on_key(hwnd_, vk, handled);
+            if (changed) sanitize_fps_field();
+            if (handled) {
+                fps_field_.caret_on = true;
+                update_fps_caret_timer();
+                invalidate_rect(fps_input_r_);
+                return;
+            }
+        }
         if (recording_action_) {
             if (vk == VK_ESCAPE) {
                 stop_recording_hotkey();
@@ -3001,12 +3171,22 @@ private:
             case WM_LBUTTONDOWN: dismiss_tooltip(); on_lbutton_down(lp); return 0;
             case WM_LBUTTONUP:
                 dragging_scroll_ = false;
+                dragging_fps_text_ = false;
                 dragging_slider_ = IdNone;
                 if (GetCapture() == hwnd) ReleaseCapture();
                 invalidate();
                 return 0;
             case WM_MOUSEMOVE: {
                 const D2D1_POINT_2F p = to_dip(lp);
+                if (dragging_fps_text_ && fps_field_.focused) {
+                    if (target_.ready()) {
+                        std::vector<Hit> dummy;
+                        Canvas cv{target_, sh_.fonts, dummy, default_theme(), std::nullopt};
+                        fps_field_.click(cv, p.x, true);
+                        invalidate_rect(fps_input_r_);
+                    }
+                    return 0;
+                }
                 if (dragging_slider_ != IdNone) {
                     update_slider_from_x(dragging_slider_, p.x);
                     return 0;
@@ -3041,7 +3221,11 @@ private:
                         InvalidateRect(hwnd_, nullptr, FALSE);
                     }
                 }
-                SetCursor((h && h->id != IdSaveDirWell && h->id != IdShareXPathWell && h->id != IdInstallUpdateDisabled) ? cursor_hand_ : cursor_arrow_);
+                if (h && h->id == IdRecFpsInput) {
+                    SetCursor(cursor_ibeam_);
+                } else {
+                    SetCursor((h && h->id != IdSaveDirWell && h->id != IdShareXPathWell && h->id != IdInstallUpdateDisabled) ? cursor_hand_ : cursor_arrow_);
+                }
                 TRACKMOUSEEVENT tme{.cbSize = sizeof(tme), .dwFlags = TME_LEAVE, .hwndTrack = hwnd};
                 TrackMouseEvent(&tme);
                 return 0;
@@ -3054,6 +3238,13 @@ private:
                 return 0;
             }
             case WM_TIMER:
+                if (wp == TIMER_CARET) {
+                    if (fps_field_.focused && window_can_render_live(visible(), minimized_) && window_active_) {
+                        fps_field_.caret_on = !fps_field_.caret_on;
+                        invalidate_rect(fps_input_r_);
+                    }
+                    return 0;
+                }
                 if (wp == TIMER_TOOLTIP) {
                     if (!visible() || !window_active_ || open_audio_drop_ != AudioDropdown::None) {
                         tooltip_.clear(hwnd_, TIMER_TOOLTIP, false);
@@ -3071,6 +3262,7 @@ private:
                 window_active_ = (LOWORD(wp) != WA_INACTIVE);
                 if (!window_active_) {
                     dismiss_tooltip();
+                    if (fps_field_.focused) set_fps_focus(false, true);
                     if (recording_action_ || record_hook_) {
                         stop_recording_hotkey();
                         invalidate();
@@ -3082,6 +3274,10 @@ private:
             case WM_DESTROY:
                 direct_manip_.shutdown();
                 KillTimer(hwnd, TIMER_TOOLTIP);
+                KillTimer(hwnd, TIMER_CARET);
+                return 0;
+            case WM_CHAR:
+                on_char(static_cast<wchar_t>(wp));
                 return 0;
             case WM_APP_RECORDED_KEY:
                 if (recording_action_) {
@@ -3149,8 +3345,13 @@ private:
     std::vector<AudioDeviceInfo> mic_devices_;
     D2D1_RECT_F desktop_drop_r_{};
     D2D1_RECT_F mic_drop_r_{};
-    bool hevc_probed_ = false;
+    bool codecs_probed_ = false;
     bool hevc_available_ = false;
+    CodecEncoderSupport av1_support_{};
+    TextField fps_field_;
+    D2D1_RECT_F fps_input_r_{};
+    D2D1_RECT_F fps_text_r_{};
+    bool dragging_fps_text_ = false;
 
     bool startup_enabled_ = false;
     bool win_prtscn_disabled_ = false;
@@ -3207,6 +3408,7 @@ private:
     std::chrono::steady_clock::time_point last_anim_{};
     HCURSOR cursor_arrow_ = nullptr;
     HCURSOR cursor_hand_ = nullptr;
+    HCURSOR cursor_ibeam_ = nullptr;
 };
 
 } // namespace capusy::ui
