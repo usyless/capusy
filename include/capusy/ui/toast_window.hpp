@@ -143,8 +143,9 @@ public:
         pressed_id_ = IdNone;
         elapsed_s_ = 0.0f;
         timeout_s_ = std::clamp(sh_.settings.toast_timeout_s, 1.0f, 15.0f);
-        if (opacity_.value < 0.05f) opacity_.snap(0.0f);
-        opacity_.set(1.0f, true);
+        const bool animate = sh_.sys_prefs.animations_enabled;
+        if (opacity_.value < 0.05f) opacity_.snap(animate ? 0.0f : 1.0f);
+        opacity_.set(1.0f, animate);
         overlay_alpha_.snap(0.0f);
         btn_hover_.set(IdNone, 0, false);
         full_dirty_ = true;
@@ -215,8 +216,9 @@ public:
         pressed_id_ = IdNone;
         elapsed_s_ = 0.0f;
         timeout_s_ = std::clamp(sh_.settings.toast_timeout_s, 1.0f, 15.0f);
-        if (opacity_.value < 0.05f) opacity_.snap(0.0f);
-        opacity_.set(1.0f, true);
+        const bool animate = sh_.sys_prefs.animations_enabled;
+        if (opacity_.value < 0.05f) opacity_.snap(animate ? 0.0f : 1.0f);
+        opacity_.set(1.0f, animate);
         overlay_alpha_.snap(0.0f);
         btn_hover_.set(IdNone, 0, false);
         full_dirty_ = true;
@@ -319,8 +321,59 @@ private:
     void ensure_anim_timer() noexcept {
         if (!hwnd_ || timer_active_) return;
         last_tick_ = std::chrono::steady_clock::now();
-        SetTimer(hwnd_, TIMER_ANIM, 16, nullptr);
+        SetTimer(hwnd_, TIMER_ANIM, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
         timer_active_ = true;
+    }
+
+    void refresh_anim_timer_rate() noexcept {
+        if (!hwnd_ || !timer_active_) return;
+        SetTimer(hwnd_, TIMER_ANIM, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+    }
+
+    void reposition_on_primary() {
+        if (!hwnd_ || !shown_) return;
+        const HMONITOR primary = MonitorFromPoint(POINT{.x = 0, .y = 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{.cbSize = sizeof(mi)};
+        if (!GetMonitorInfoW(primary, &mi)) return;
+        UINT dx = 96;
+        UINT dy = 96;
+        if (FAILED(GetDpiForMonitor(primary, MDT_EFFECTIVE_DPI, &dx, &dy)) || dx == 0) dx = 96;
+        const float s = static_cast<float>(dx) / 96.0f;
+
+        float w_dip = 0.0f;
+        float h_dip = 0.0f;
+        if (color_mode_) {
+            w_dip = std::clamp(sh_.settings.toast_width_dip, 210.0f, 320.0f);
+            h_dip = 70.0f;
+        } else {
+            w_dip = std::clamp(sh_.settings.toast_width_dip, 160.0f, 420.0f);
+            const float aspect = (meta_w_ > 0 && meta_h_ > 0) ? (static_cast<float>(meta_h_) / static_cast<float>(meta_w_)) : 0.5625f;
+            h_dip = std::clamp(w_dip * aspect, 84.0f, w_dip * 0.72f) + 34.0f;
+        }
+
+        const int margin = static_cast<int>(std::lround(16.0f * s));
+        const int raw_w = static_cast<int>(std::lround(w_dip * s));
+        const int raw_h = static_cast<int>(std::lround(h_dip * s));
+        const WindowRect work{.left = mi.rcWork.left, .top = mi.rcWork.top, .right = mi.rcWork.right, .bottom = mi.rcWork.bottom};
+        const WindowRect desired{
+            .left = mi.rcWork.right - raw_w - margin,
+            .top = mi.rcWork.bottom - raw_h - margin,
+            .right = mi.rcWork.right - margin,
+            .bottom = mi.rcWork.bottom - margin,
+        };
+        const WindowRect placed = clamp_rect_to_work_area(desired, work);
+        const int px_w = placed.width();
+        const int px_h = placed.height();
+
+        SetWindowPos(hwnd_, HWND_TOPMOST, placed.left, placed.top, px_w, px_h, SWP_NOACTIVATE);
+        if (target_.ready()) {
+            (void)target_.resize(static_cast<UINT>(px_w), static_cast<UINT>(px_h));
+            (void)target_.sync_dpi();
+        }
+        refresh_anim_timer_rate();
+        full_dirty_ = true;
+        reset_draw_cache();
+        render();
     }
 
     void stop_anim_timer() noexcept {
@@ -501,6 +554,17 @@ private:
         switch (msg) {
             case WM_MOUSEACTIVATE: return MA_NOACTIVATE; // NEVER steal focus!
             case WM_ERASEBKGND: return 1;
+            case WM_DISPLAYCHANGE:
+            case WM_DPICHANGED:
+                if (self->shown_) {
+                    self->reposition_on_primary();
+                }
+                return 0;
+            case WM_SETTINGCHANGE:
+                if (self->shown_ && usylibpp::ui::is_workarea_change(wp)) {
+                    self->reposition_on_primary();
+                }
+                return 0;
             case WM_TIMER:
                 if (wp == TIMER_ANIM) {
                     const bool keep_going = self->step_anim();

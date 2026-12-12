@@ -201,6 +201,13 @@ public:
         invalidate();
     }
 
+    void refresh_audio_devices() {
+        if (!visible()) return;
+        desktop_devices_ = enumerate_audio_devices(AudioFlow::Render);
+        mic_devices_ = enumerate_audio_devices(AudioFlow::Capture);
+        invalidate();
+    }
+
     void refresh_external_state(bool reload_if_changed = true) {
         const bool cur_startup = is_startup_enabled();
         const bool cur_prtscn = is_windows_printscreen_snipping_disabled();
@@ -527,9 +534,16 @@ private:
         check(sw_auto_update_, IdToggleAutoUpdate);
     }
 
+    void recover_gpu() {
+        target_.release();
+        sh_.gfx.recover(hwnd_);
+        invalidate();
+    }
+
     bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
-        const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float raw_dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float dt = sh_.sys_prefs.animations_enabled ? raw_dt : 10.0f;
         last_anim_ = now;
 
         bool moving = hover_.step(dt);
@@ -757,9 +771,7 @@ private:
         last_tooltip_dirty_ = curr_tip_dirty;
         anim_active_ = window_can_render_live(visible(), minimized_) && anim;
         if (!ok) {
-            target_.release();
-            sh_.gfx.recover(hwnd_);
-            invalidate();
+            recover_gpu();
         }
     }
 
@@ -2882,11 +2894,34 @@ private:
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
                 ensure_window_on_screen(hwnd);
-                invalidate();
+                if (sh_.gfx.adapter_stale(hwnd)) {
+                    recover_gpu();
+                } else {
+                    invalidate();
+                }
                 return 0;
             case WM_DISPLAYCHANGE:
                 if (visible()) {
                     ensure_window_on_screen(hwnd);
+                    if (sh_.gfx.adapter_stale(hwnd)) {
+                        recover_gpu();
+                    } else {
+                        invalidate();
+                    }
+                } else if (sh_.gfx.adapter_stale(hwnd)) {
+                    target_.release();
+                }
+                return 0;
+            case WM_SETTINGCHANGE:
+                if (usylibpp::ui::is_workarea_change(wp) && visible()) {
+                    ensure_window_on_screen(hwnd);
+                }
+                if (sh_.refresh_system_prefs() && visible()) {
+                    invalidate();
+                }
+                return 0;
+            case WM_THEMECHANGED:
+                if (sh_.refresh_system_prefs() && visible()) {
                     invalidate();
                 }
                 return 0;

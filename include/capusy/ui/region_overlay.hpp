@@ -476,6 +476,13 @@ public:
         }
     }
 
+    void refresh_audio_devices() {
+        if (!active() || mode_ != OverlayMode::RecordRegion) return;
+        desktop_devices_ = enumerate_audio_devices(AudioFlow::Render);
+        mic_devices_ = enumerate_audio_devices(AudioFlow::Capture);
+        schedule_all();
+    }
+
     void reset_gpu() noexcept {
         round_stroke_.reset();
         crosshair_dash_stroke_.reset();
@@ -1582,8 +1589,12 @@ private:
 
     void start_tooltip_anim(HWND hwnd) noexcept {
         if (!hwnd) return;
+        if (!sh_.sys_prefs.animations_enabled) {
+            (void)tooltip_.step(10.0f);
+            return;
+        }
         last_tooltip_anim_ = std::chrono::steady_clock::now();
-        SetTimer(hwnd, TIMER_TOOLTIP_ANIM, 16, nullptr);
+        SetTimer(hwnd, TIMER_TOOLTIP_ANIM, usylibpp::ui::refresh_timer_interval_ms(hwnd), nullptr);
     }
 
     bool dismiss_tooltip() noexcept {
@@ -2896,6 +2907,29 @@ private:
         }
     }
 
+    void on_display_change() {
+        if (monitors_.empty()) return;
+        const auto fresh = enumerate_monitors();
+        if (fresh.size() != monitors_.size()) {
+            cancel();
+            return;
+        }
+        for (size_t i = 0; i < monitors_.size(); ++i) {
+            const auto& cur = monitors_[i]->info;
+            const auto& nxt = fresh[i];
+            if (cur.hmon != nxt.hmon || !EqualRect(&cur.rect, &nxt.rect) || cur.dpi != nxt.dpi) {
+                cancel();
+                return;
+            }
+        }
+        for (const auto& m : monitors_) {
+            m->refresh_hz = usylibpp::ui::monitor_refresh_hz(m->info.hmon);
+        }
+        if (hovered_monitor_idx_ < monitors_.size()) {
+            pacer_hz_.store(std::max(monitors_[hovered_monitor_idx_]->refresh_hz, 30u), std::memory_order_release);
+        }
+    }
+
     static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_NCCREATE) {
             auto* mw = reinterpret_cast<MonitorWindow*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
@@ -2919,7 +2953,11 @@ private:
     LRESULT handle(MonitorWindow& mw, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
             case WM_CLOSE:
+            case WM_DPICHANGED:
                 cancel();
+                return 0;
+            case WM_DISPLAYCHANGE:
+                on_display_change();
                 return 0;
             case WM_ERASEBKGND: return 1;
             case WM_OVERLAY_VSYNC:

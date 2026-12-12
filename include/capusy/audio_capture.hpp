@@ -481,76 +481,24 @@ public:
     ~WasapiCaptureStream() { close(); }
 
     bool open(AudioFlow flow, std::string_view device_id_utf8, uint32_t target_sample_rate = AUDIO_OUT_SAMPLE_RATE) {
-        close();
-        wil::com_ptr<IMMDeviceEnumerator> enumerator;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
-            return false;
-        }
-
-        const EDataFlow edf = (flow == AudioFlow::Render) ? eRender : eCapture;
-        wil::com_ptr<IMMDevice> device;
-        if (!device_id_utf8.empty()) {
-            const std::wstring wid = to_wide(device_id_utf8);
-            if (SUCCEEDED(enumerator->GetDevice(wid.c_str(), &device)) && device) {
-                DWORD state = 0;
-                if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE) {
-                    device.reset();
-                }
-            }
-        }
-        if (!device) {
-            if (FAILED(enumerator->GetDefaultAudioEndpoint(edf, eConsole, &device)) || !device) {
-                return false;
-            }
-        }
-
-        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_))) || !client_) {
-            return false;
-        }
-
-        WAVEFORMATEX* raw_fmt = nullptr;
-        if (FAILED(client_->GetMixFormat(&raw_fmt)) || !raw_fmt) {
-            close();
-            return false;
-        }
-        const auto fmt_guard = wil::scope_exit([&] { CoTaskMemFree(raw_fmt); });
-
-        fmt_ = detail::detect_wave_format(raw_fmt);
-        channels_ = raw_fmt->nChannels;
-        block_align_ = raw_fmt->nBlockAlign;
-        sample_rate_ = raw_fmt->nSamplesPerSec;
-        if (fmt_ == AudioSampleFormat::Unknown || channels_ == 0 || block_align_ == 0 || sample_rate_ == 0) {
-            close();
-            return false;
-        }
-
-        const DWORD flags = (flow == AudioFlow::Render) ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0u;
-        constexpr REFERENCE_TIME kBufferDuration = 1'000'000; // 100 ms
-        if (FAILED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kBufferDuration, 0, raw_fmt, nullptr))) {
-            close();
-            return false;
-        }
-
-        if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&capture_))) || !capture_) {
-            close();
-            return false;
-        }
-
-        resampler_.reset(sample_rate_, target_sample_rate > 0 ? target_sample_rate : AUDIO_OUT_SAMPLE_RATE);
-        scratch_.reserve(4096);
-        return true;
+        flow_ = flow;
+        requested_device_id_.assign(device_id_utf8);
+        target_sample_rate_ = target_sample_rate > 0 ? target_sample_rate : AUDIO_OUT_SAMPLE_RATE;
+        needs_reopen_ = false;
+        return open_internal();
     }
 
-    [[nodiscard]] bool opened() const noexcept { return client_ != nullptr && capture_ != nullptr; }
+    [[nodiscard]] bool opened() const noexcept { return (client_ != nullptr && capture_ != nullptr) || needs_reopen_; }
 
     void retarget_sample_rate(uint32_t target_sample_rate) noexcept {
+        if (target_sample_rate > 0) target_sample_rate_ = target_sample_rate;
         if (sample_rate_ > 0 && target_sample_rate > 0) {
             resampler_.reset(sample_rate_, target_sample_rate);
         }
     }
 
     bool start() noexcept {
-        if (!client_) return false;
+        if (!client_) return needs_reopen_;
         started_ = SUCCEEDED(client_->Start());
         return started_;
     }
@@ -563,29 +511,40 @@ public:
     }
 
     void close() noexcept {
-        stop();
-        capture_.reset();
-        client_.reset();
-        fmt_ = AudioSampleFormat::Unknown;
-        channels_ = 0;
-        block_align_ = 0;
-        sample_rate_ = 0;
+        close_client_only();
+        needs_reopen_ = false;
     }
 
     /// Drains all currently queued WASAPI packets into `out_fifo` (48 kHz interleaved stereo float).
     /// Returns true if at least one packet was received from the audio engine.
+    /// Automatically recovers from `AUDCLNT_E_DEVICE_INVALIDATED` (device unplug / default switch).
     bool drain_into(StereoFloatFifo& out_fifo) {
-        if (!capture_) return false;
+        if (!capture_) {
+            if (needs_reopen_) try_reopen_throttled();
+            if (!capture_) return false;
+        }
         bool received = false;
         for (;;) {
             UINT32 packet_frames = 0;
-            if (FAILED(capture_->GetNextPacketSize(&packet_frames)) || packet_frames == 0) break;
+            const HRESULT sz_hr = capture_->GetNextPacketSize(&packet_frames);
+            if (FAILED(sz_hr)) {
+                if (is_device_invalidated(sz_hr)) {
+                    mark_invalidated();
+                }
+                break;
+            }
+            if (packet_frames == 0) break;
 
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
             const HRESULT hr = capture_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
-            if (FAILED(hr)) break;
+            if (FAILED(hr)) {
+                if (is_device_invalidated(hr)) {
+                    mark_invalidated();
+                }
+                break;
+            }
 
             if (frames > 0) {
                 received = true;
@@ -605,6 +564,103 @@ public:
     }
 
 private:
+    [[nodiscard]] static bool is_device_invalidated(HRESULT hr) noexcept {
+        return hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+               hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+               hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+    }
+
+    void close_client_only() noexcept {
+        stop();
+        capture_.reset();
+        client_.reset();
+        fmt_ = AudioSampleFormat::Unknown;
+        channels_ = 0;
+        block_align_ = 0;
+        sample_rate_ = 0;
+    }
+
+    void mark_invalidated() noexcept {
+        close_client_only();
+        needs_reopen_ = true;
+        last_reopen_tick_ = 0; // allow immediate first reopen attempt on next drain
+    }
+
+    void try_reopen_throttled() {
+        const ULONGLONG now = GetTickCount64();
+        if (last_reopen_tick_ != 0 && (now - last_reopen_tick_) < 250u) return;
+        last_reopen_tick_ = now;
+        if (open_internal() && start()) {
+            needs_reopen_ = false;
+        }
+    }
+
+    bool open_internal() {
+        close_client_only();
+        wil::com_ptr<IMMDeviceEnumerator> enumerator;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+            return false;
+        }
+
+        const EDataFlow edf = (flow_ == AudioFlow::Render) ? eRender : eCapture;
+        wil::com_ptr<IMMDevice> device;
+        if (!requested_device_id_.empty()) {
+            const std::wstring wid = to_wide(requested_device_id_);
+            if (SUCCEEDED(enumerator->GetDevice(wid.c_str(), &device)) && device) {
+                DWORD state = 0;
+                if (FAILED(device->GetState(&state)) || state != DEVICE_STATE_ACTIVE) {
+                    device.reset();
+                }
+            }
+        }
+        if (!device) {
+            if (FAILED(enumerator->GetDefaultAudioEndpoint(edf, eConsole, &device)) || !device) {
+                return false;
+            }
+        }
+
+        if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client_))) || !client_) {
+            return false;
+        }
+
+        WAVEFORMATEX* raw_fmt = nullptr;
+        if (FAILED(client_->GetMixFormat(&raw_fmt)) || !raw_fmt) {
+            close_client_only();
+            return false;
+        }
+        const auto fmt_guard = wil::scope_exit([&] { CoTaskMemFree(raw_fmt); });
+
+        fmt_ = detail::detect_wave_format(raw_fmt);
+        channels_ = raw_fmt->nChannels;
+        block_align_ = raw_fmt->nBlockAlign;
+        sample_rate_ = raw_fmt->nSamplesPerSec;
+        if (fmt_ == AudioSampleFormat::Unknown || channels_ == 0 || block_align_ == 0 || sample_rate_ == 0) {
+            close_client_only();
+            return false;
+        }
+
+        const DWORD flags = (flow_ == AudioFlow::Render) ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0u;
+        constexpr REFERENCE_TIME kBufferDuration = 1'000'000; // 100 ms
+        if (FAILED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kBufferDuration, 0, raw_fmt, nullptr))) {
+            close_client_only();
+            return false;
+        }
+
+        if (FAILED(client_->GetService(__uuidof(IAudioCaptureClient), reinterpret_cast<void**>(&capture_))) || !capture_) {
+            close_client_only();
+            return false;
+        }
+
+        resampler_.reset(sample_rate_, target_sample_rate_);
+        scratch_.reserve(4096);
+        return true;
+    }
+
+    AudioFlow flow_ = AudioFlow::Render;
+    std::string requested_device_id_;
+    uint32_t target_sample_rate_ = AUDIO_OUT_SAMPLE_RATE;
+    bool needs_reopen_ = false;
+    ULONGLONG last_reopen_tick_ = 0;
     wil::com_ptr<IAudioClient> client_;
     wil::com_ptr<IAudioCaptureClient> capture_;
     AudioSampleFormat fmt_ = AudioSampleFormat::Unknown;
@@ -614,6 +670,121 @@ private:
     bool started_ = false;
     StereoResampler resampler_;
     std::vector<StereoFrame> scratch_;
+};
+
+/// Lightweight `IMMNotificationClient` that posts a coalesced window message whenever Windows audio
+/// endpoints are added, removed, state-changed, or default-switched.
+class AudioDeviceWatcher {
+public:
+    AudioDeviceWatcher() = default;
+    AudioDeviceWatcher(const AudioDeviceWatcher&) = delete;
+    AudioDeviceWatcher& operator=(const AudioDeviceWatcher&) = delete;
+    AudioDeviceWatcher(AudioDeviceWatcher&&) = delete;
+    AudioDeviceWatcher& operator=(AudioDeviceWatcher&&) = delete;
+    ~AudioDeviceWatcher() { stop(); }
+
+    bool start(HWND notify_hwnd, UINT msg) noexcept {
+        stop();
+        if (!notify_hwnd || msg == 0u) return false;
+        wil::com_ptr<IMMDeviceEnumerator> enumerator;
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+            return false;
+        }
+        auto* raw_client = new (std::nothrow) Client(notify_hwnd, msg);
+        if (!raw_client) return false;
+        client_.attach(raw_client);
+        if (FAILED(enumerator->RegisterEndpointNotificationCallback(client_.get()))) {
+            client_.reset();
+            return false;
+        }
+        enumerator_ = std::move(enumerator);
+        return true;
+    }
+
+    void stop() noexcept {
+        if (enumerator_ && client_) {
+            client_->detach();
+            (void)enumerator_->UnregisterEndpointNotificationCallback(client_.get());
+        }
+        client_.reset();
+        enumerator_.reset();
+    }
+
+    void acknowledge() noexcept {
+        if (client_) client_->acknowledge();
+    }
+
+private:
+    class Client final : public IMMNotificationClient {
+    public:
+        Client(HWND hwnd, UINT msg) noexcept : hwnd_{hwnd}, msg_{msg} {}
+
+        void detach() noexcept {
+            hwnd_.store(nullptr, std::memory_order_release);
+        }
+
+        void acknowledge() noexcept {
+            pending_.store(false, std::memory_order_release);
+        }
+
+        ULONG STDMETHODCALLTYPE AddRef() noexcept override {
+            return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        }
+
+        ULONG STDMETHODCALLTYPE Release() noexcept override {
+            const ULONG r = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+            if (r == 0u) delete this;
+            return r;
+        }
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) noexcept override {
+            if (!ppv) return E_POINTER;
+            if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMMNotificationClient))) {
+                *ppv = static_cast<IMMNotificationClient*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) noexcept override {
+            notify();
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) noexcept override {
+            notify();
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) noexcept override {
+            notify();
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) noexcept override {
+            notify();
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) noexcept override {
+            return S_OK;
+        }
+
+    private:
+        void notify() noexcept {
+            const HWND h = hwnd_.load(std::memory_order_acquire);
+            if (!h) return;
+            if (!pending_.exchange(true, std::memory_order_acq_rel) && !PostMessageW(h, msg_, 0, 0)) {
+                pending_.store(false, std::memory_order_release);
+            }
+        }
+
+        std::atomic<ULONG> refs_{1u};
+        std::atomic<HWND> hwnd_{nullptr};
+        UINT msg_ = 0u;
+        std::atomic<bool> pending_{false};
+    };
+
+    wil::com_ptr<IMMDeviceEnumerator> enumerator_;
+    wil::com_ptr<Client> client_;
 };
 
 #endif // CAPUSY_HAS_WASAPI

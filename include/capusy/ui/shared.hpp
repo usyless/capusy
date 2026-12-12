@@ -9,6 +9,7 @@
 #include <capusy/update_logic.hpp>
 
 #include <usylibpp/ui/drag_drop.hpp>
+#include <usylibpp/ui/system_events.hpp>
 
 #include <atomic>
 #include <dwmapi.h>
@@ -26,11 +27,13 @@ inline constexpr UINT WM_APP_THUMBS = WM_APP + 10;
 inline constexpr UINT WM_APP_CALL = WM_APP + 11;
 inline constexpr UINT WM_APP_VIDEO = WM_APP + 12;
 inline constexpr UINT WM_APP_CAPTURE_SAVED = WM_APP + 13;
+inline constexpr UINT WM_APP_AUDIO_DEVICES = WM_APP + 14;
 
 /// Shared application state (UI thread only unless noted).
 struct Shared {
     Gfx gfx;
     Fonts fonts;
+    usylibpp::ui::SystemUiPrefs sys_prefs = usylibpp::ui::SystemUiPrefs::query();
     Settings settings;
     HistoryStore history;
     Thumbs thumbs{96, false};
@@ -74,6 +77,14 @@ struct Shared {
 
     void save() const {
         (void)save_settings(settings);
+    }
+
+    bool refresh_system_prefs() {
+        const auto next = usylibpp::ui::SystemUiPrefs::query();
+        if (next == sys_prefs) return false;
+        sys_prefs = next;
+        (void)fonts.reapply_text_scale(sys_prefs.text_scale);
+        return true;
     }
 };
 

@@ -155,6 +155,26 @@ private:
         (void)sh_.gfx.d2d_factory()->CreateStrokeStyle(&props, dashes.data(), static_cast<UINT32>(dashes.size()), &dash_stroke_);
     }
 
+    void reposition_pill_for_dpi() {
+        if (!pill_hwnd_) return;
+        UINT dpi = GetDpiForWindow(pill_hwnd_);
+        if (dpi == 0) dpi = GetDpiForSystem();
+        const float s = static_cast<float>(dpi > 0 ? dpi : 96u) / 96.0f;
+        const bool desk_on = recorder_ && recorder_->desktop_audio_active();
+        const bool mic_on = recorder_ && recorder_->mic_audio_active();
+        const float extra_w = (desk_on ? 18.0f : 0.0f) + (mic_on ? 18.0f : 0.0f) + ((desk_on || mic_on) ? 6.0f : 0.0f);
+        const int pw = static_cast<int>(std::lround((192.0f + extra_w) * s));
+        const int ph = static_cast<int>(std::lround(40.0f * s));
+        SetWindowPos(pill_hwnd_, nullptr, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        ensure_window_on_screen(pill_hwnd_, 40.0f, 120.0f, 24.0f, true);
+        if (pill_target_.ready()) {
+            (void)pill_target_.resize(static_cast<UINT>(pw), static_cast<UINT>(ph));
+            (void)pill_target_.sync_dpi();
+        }
+        pill_full_dirty_ = true;
+        render_pill(true);
+    }
+
     void render_border() {
         if (!border_target_.ready()) return;
         std::vector<Hit> unused;
@@ -236,6 +256,13 @@ private:
         if (msg == WM_NCHITTEST) return HTTRANSPARENT;
         if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
         if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE) {
+            if (auto* self = reinterpret_cast<RecordingOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
+                (void)self->border_target_.sync_dpi();
+                self->render_border();
+            }
+            return 0;
+        }
         if (msg == WM_PAINT) {
             if (auto* self = reinterpret_cast<RecordingOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA))) {
                 self->render_border();
@@ -256,7 +283,13 @@ private:
             case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
             case WM_ERASEBKGND: return 1;
             case WM_DISPLAYCHANGE:
-                ensure_window_on_screen(hwnd, 40.0f, 120.0f, 24.0f, true);
+            case WM_DPICHANGED:
+                self->reposition_pill_for_dpi();
+                return 0;
+            case WM_SETTINGCHANGE:
+                if (usylibpp::ui::is_workarea_change(wp)) {
+                    ensure_window_on_screen(hwnd, 40.0f, 120.0f, 24.0f, true);
+                }
                 return 0;
             case WM_TIMER:
                 self->render_pill();

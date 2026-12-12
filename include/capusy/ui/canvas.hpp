@@ -87,8 +87,10 @@ enum class Align : uint8_t { Left, Center, Right };
 
 class Fonts {
 public:
-    bool init(IDWriteFactory3* dw) {
+    bool init(IDWriteFactory3* dw, float text_scale = 1.0f) {
         dw_ = dw;
+        text_scale_ = std::clamp(text_scale, 1.0f, 1.5f);
+        clear_caches();
         wil::com_ptr<IDWriteFontCollection> sys;
         if (dw_) dw_->GetSystemFontCollection(&sys);
         const std::wstring text = pick(sys.get(), L"Segoe UI Variable Text", L"Segoe UI");
@@ -122,8 +124,9 @@ public:
             {.f = Font::IconLarge, .family = &icon, .size = 20.0f, .weight = DWRITE_FONT_WEIGHT_NORMAL, .wrap = false, .is_icon = true},
         },};
         for (const auto& d : defs) {
+            const float eff_size = d.is_icon ? d.size : (d.size * text_scale_);
             wil::com_ptr<IDWriteTextFormat> fmt;
-            if (FAILED(dw->CreateTextFormat(d.family->c_str(), nullptr, d.weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, d.size, L"en-us", &fmt))) return false;
+            if (FAILED(dw->CreateTextFormat(d.family->c_str(), nullptr, d.weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, eff_size, L"en-us", &fmt))) return false;
             fmt->SetWordWrapping(d.wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
             fmt->SetParagraphAlignment(d.wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             if (!d.wrap) {
@@ -133,10 +136,16 @@ public:
                     fmt->SetTrimming(&trim, ellipsis.get());
                 }
             }
-            if (!d.is_icon) center_cap_metrics(sys.get(), fmt.get(), *d.family, d.weight, d.size);
+            if (!d.is_icon) center_cap_metrics(sys.get(), fmt.get(), *d.family, d.weight, eff_size);
             formats_[static_cast<size_t>(d.f)] = std::move(fmt);
         }
         return true;
+    }
+
+    bool reapply_text_scale(float text_scale) {
+        const float clamped = std::clamp(text_scale, 1.0f, 1.5f);
+        if (!dw_ || std::fabs(clamped - text_scale_) <= 1e-3f) return false;
+        return init(dw_, clamped);
     }
 
     void clear_caches() noexcept {
@@ -287,6 +296,7 @@ private:
     }
 
     IDWriteFactory3* dw_ = nullptr;
+    float text_scale_ = 1.0f;
     std::array<wil::com_ptr<IDWriteTextFormat>, static_cast<size_t>(Font::Count)> formats_;
     std::unordered_map<uint64_t, float> width_cache_;
     std::unordered_map<uint64_t, SingleLineEntry> single_line_cache_;

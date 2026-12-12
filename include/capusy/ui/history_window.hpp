@@ -911,7 +911,7 @@ private:
         if (is_playable_video(e)) {
             if (visible() && sh_.gfx.d3d()) {
                 video_.open(wpath, sh_.gfx.d3d(), sh_.gfx.epoch(), true);
-                SetTimer(hwnd_, TIMER_VIDEO, 16, nullptr);
+                start_video_timer();
             }
         } else {
             video_.close();
@@ -1066,9 +1066,23 @@ private:
         if (!found) full_dirty = true;
     }
 
+    void start_video_timer() noexcept {
+        if (hwnd_) SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+    }
+
+    void recover_gpu() {
+        target_.release();
+        sh_.gfx.recover(hwnd_);
+        sh_.thumbs.reset_gpu();
+        sh_.previews.reset_gpu();
+        video_.reset_gpu();
+        invalidate();
+    }
+
     bool step_anim() {
         const auto now = std::chrono::steady_clock::now();
-        const float dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float raw_dt = std::clamp(std::chrono::duration<float>(now - last_anim_).count(), 0.001f, 0.05f);
+        const float dt = sh_.sys_prefs.animations_enabled ? raw_dt : 10.0f;
         last_anim_ = now;
 
         bool moving = hover_.step(dt);
@@ -1133,7 +1147,7 @@ private:
         }
 
         if (video_.needs_recover() && sh_.gfx.d3d() && video_.recover_if_needed(sh_.gfx.d3d(), sh_.gfx.epoch())) {
-            SetTimer(hwnd_, TIMER_VIDEO, 16, nullptr);
+            start_video_timer();
             full_dirty_ = true;
         }
         if (video_.active() && target_.dc() &&
@@ -1188,12 +1202,7 @@ private:
         last_tooltip_dirty_ = curr_tip_dirty;
         anim_active_ = window_can_render_live(visible(), minimized_) && anim;
         if (!ok) {
-            target_.release();
-            sh_.gfx.recover(hwnd_);
-            sh_.thumbs.reset_gpu();
-            sh_.previews.reset_gpu();
-            video_.reset_gpu();
-            invalidate();
+            recover_gpu();
         }
     }
 
@@ -2038,7 +2047,7 @@ private:
                     invalidate();
                 } else {
                     video_.toggle_play();
-                    if (video_.needs_timer()) SetTimer(hwnd_, TIMER_VIDEO, 16, nullptr);
+                    if (video_.needs_timer()) start_video_timer();
                     if (video_bar_rect_.right > video_bar_rect_.left) {
                         invalidate_rect(video_bar_rect_);
                     } else {
@@ -2236,7 +2245,7 @@ private:
         if (scrubbing_video_) {
             scrubbing_video_ = false;
             video_.end_scrub();
-            if (video_.needs_timer()) SetTimer(hwnd_, TIMER_VIDEO, 16, nullptr);
+            if (video_.needs_timer()) start_video_timer();
             invalidate();
         }
         if (GetCapture() == hwnd_) ReleaseCapture();
@@ -2339,7 +2348,7 @@ private:
                 sync_preview_media();
             } else {
                 video_.toggle_play();
-                if (video_.needs_timer()) SetTimer(hwnd_, TIMER_VIDEO, 16, nullptr);
+                if (video_.needs_timer()) start_video_timer();
             }
             invalidate();
         }
@@ -2375,11 +2384,39 @@ private:
             case WM_EXITSIZEMOVE:
                 in_sizemove_ = false;
                 ensure_window_on_screen(hwnd);
-                invalidate();
+                if (sh_.gfx.adapter_stale(hwnd)) {
+                    recover_gpu();
+                } else {
+                    if (video_.needs_timer()) start_video_timer();
+                    invalidate();
+                }
                 return 0;
             case WM_DISPLAYCHANGE:
                 if (visible()) {
                     ensure_window_on_screen(hwnd);
+                    if (sh_.gfx.adapter_stale(hwnd)) {
+                        recover_gpu();
+                    } else {
+                        if (video_.needs_timer()) start_video_timer();
+                        invalidate();
+                    }
+                } else if (sh_.gfx.adapter_stale(hwnd)) {
+                    target_.release();
+                }
+                return 0;
+            case WM_SETTINGCHANGE:
+                if (usylibpp::ui::is_workarea_change(wp) && visible()) {
+                    ensure_window_on_screen(hwnd);
+                }
+                if (usylibpp::ui::is_caret_blink_change(wp)) {
+                    sync_caret_timer();
+                }
+                if (sh_.refresh_system_prefs() && visible()) {
+                    invalidate();
+                }
+                return 0;
+            case WM_THEMECHANGED:
+                if (sh_.refresh_system_prefs() && visible()) {
                     invalidate();
                 }
                 return 0;
@@ -2396,7 +2433,7 @@ private:
                     pending_dirty_.clear();
                     render();
                     sync_caret_timer();
-                    if (video_.needs_timer()) SetTimer(hwnd, TIMER_VIDEO, 16, nullptr);
+                    if (video_.needs_timer()) start_video_timer();
                 }
                 return 0;
             case WM_DPICHANGED: {
@@ -2436,7 +2473,7 @@ private:
                 return 0;
             case WM_APP_VIDEO:
                 if (video_.process_events()) {
-                    if (window_can_render_live(visible(), minimized_) && video_.needs_timer()) SetTimer(hwnd, TIMER_VIDEO, 16, nullptr);
+                    if (window_can_render_live(visible(), minimized_) && video_.needs_timer()) start_video_timer();
                     if (preview_rect_.right > preview_rect_.left) invalidate_rect(preview_rect_);
                     if (video_bar_rect_.right > video_bar_rect_.left) invalidate_rect(video_bar_rect_);
                     if (preview_rect_.right <= preview_rect_.left) invalidate();

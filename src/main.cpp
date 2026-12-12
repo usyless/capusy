@@ -75,7 +75,7 @@ public:
             MessageBoxW(nullptr, L"Failed to initialize Direct3D / Direct2D 1.3.", APP_NAME, MB_ICONERROR | MB_OK);
             return false;
         }
-        if (!sh_.fonts.init(sh_.gfx.dwrite())) {
+        if (!sh_.fonts.init(sh_.gfx.dwrite(), sh_.sys_prefs.text_scale)) {
             MessageBoxW(nullptr, L"Failed to initialize DirectWrite fonts.", APP_NAME, MB_ICONERROR | MB_OK);
             return false;
         }
@@ -92,6 +92,8 @@ public:
         ChangeWindowMessageFilterEx(tray_hwnd_, msg_open_settings(), MSGFLT_ALLOW, nullptr);
         ChangeWindowMessageFilterEx(tray_hwnd_, msg_cli_action(), MSGFLT_ALLOW, nullptr);
         sh_.call_hwnd.store(tray_hwnd_, std::memory_order_release);
+        session_power_guard_.attach(tray_hwnd_);
+        (void)audio_watcher_.start(tray_hwnd_, WM_APP_AUDIO_DEVICES);
 
         history_win_ = std::make_unique<HistoryWindow>(sh_);
         settings_win_ = std::make_unique<SettingsWindow>(sh_);
@@ -146,6 +148,8 @@ public:
         (void)OleFlushClipboard();
         sh_.history.close();
         if (tray_hwnd_) {
+            audio_watcher_.stop();
+            session_power_guard_.detach();
             MSG leftover;
             while (PeekMessageW(&leftover, tray_hwnd_, WM_APP_CALL, WM_APP_CALL, PM_REMOVE)) {
                 if (leftover.lParam) delete reinterpret_cast<std::function<void()>*>(leftover.lParam);
@@ -1029,7 +1033,36 @@ private:
                         break;
                 }
                 return 0;
+            case WM_APP_AUDIO_DEVICES:
+                audio_watcher_.acknowledge();
+                if (settings_win_) settings_win_->refresh_audio_devices();
+                if (region_overlay_) region_overlay_->refresh_audio_devices();
+                return 0;
+            case WM_POWERBROADCAST: {
+                const auto disp = usylibpp::ui::parse_display_state_powerbroadcast(wp, lp);
+                if (wp == PBT_APMSUSPEND || (disp.has_value() && !*disp)) {
+                    on_system_suspend_or_lock();
+                } else if (wp == PBT_APMRESUMEAUTOMATIC || (disp.has_value() && *disp)) {
+                    on_system_resume();
+                }
+                return TRUE;
+            }
+            case WM_WTSSESSION_CHANGE:
+                if (usylibpp::ui::is_session_lock_or_disconnect(wp)) {
+                    on_system_suspend_or_lock();
+                } else if (usylibpp::ui::is_session_unlock_or_connect(wp)) {
+                    on_system_resume();
+                }
+                return 0;
+            case WM_THEMECHANGED:
+                if (sh_.refresh_system_prefs() && sh_.on_redraw_all) {
+                    sh_.on_redraw_all();
+                }
+                return 0;
             case WM_SETTINGCHANGE: {
+                if (sh_.refresh_system_prefs() && sh_.on_redraw_all) {
+                    sh_.on_redraw_all();
+                }
                 const bool cur_disabled = is_windows_printscreen_snipping_disabled();
                 if (cur_disabled != last_win_prtscn_disabled_) {
                     last_win_prtscn_disabled_ = cur_disabled;
@@ -1111,8 +1144,25 @@ private:
         }
     }
 
+    void on_system_suspend_or_lock() {
+        if (region_overlay_ && region_overlay_->active()) {
+            region_overlay_->cancel();
+        }
+        if (sh_.recording_active && !recording_stopping_) {
+            stop_recording();
+        }
+    }
+
+    void on_system_resume() {
+        if (sh_.gfx.ready() && sh_.gfx.adapter_stale(tray_hwnd_)) {
+            if (sh_.on_redraw_all) sh_.on_redraw_all();
+        }
+    }
+
     HINSTANCE inst_ = nullptr;
     HWND tray_hwnd_ = nullptr;
+    usylibpp::ui::SessionPowerGuard session_power_guard_;
+    AudioDeviceWatcher audio_watcher_;
     UINT taskbar_created_ = 0;
     wil::unique_hicon tray_icon_;
     wil::unique_hicon tray_rec_icon_;
