@@ -1067,7 +1067,13 @@ private:
     }
 
     void start_video_timer() noexcept {
-        if (hwnd_) SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+        if (!hwnd_) return;
+        if (video_.is_playing() && window_can_render_live(visible(), minimized_)) {
+            KillTimer(hwnd_, TIMER_VIDEO);
+            start_anim();
+        } else {
+            SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+        }
     }
 
     void recover_gpu() {
@@ -1150,10 +1156,17 @@ private:
             start_video_timer();
             full_dirty_ = true;
         }
-        if (video_.active() && target_.dc() &&
-            video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc()) == MediaTickStatus::FrameReady && !full_dirty_) {
-            if (preview_rect_.right > preview_rect_.left) pending_dirty_.push_back(preview_rect_);
-            if (video_bar_rect_.right > video_bar_rect_.left) pending_dirty_.push_back(video_bar_rect_);
+        const bool video_playing = video_.active() && video_.is_playing();
+        if (video_.active() && target_.dc()) {
+            const auto st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
+            if (!full_dirty_) {
+                if (st == MediaTickStatus::FrameReady) {
+                    if (preview_rect_.right > preview_rect_.left) pending_dirty_.push_back(preview_rect_);
+                    if (video_bar_rect_.right > video_bar_rect_.left) pending_dirty_.push_back(video_bar_rect_);
+                } else if (video_playing && video_bar_rect_.right > video_bar_rect_.left) {
+                    pending_dirty_.push_back(video_bar_rect_);
+                }
+            }
         }
 
         dirty_dips_scratch_.clear();
@@ -1200,7 +1213,7 @@ private:
             }
         });
         last_tooltip_dirty_ = curr_tip_dirty;
-        anim_active_ = window_can_render_live(visible(), minimized_) && anim;
+        anim_active_ = window_can_render_live(visible(), minimized_) && (anim || video_playing);
         if (!ok) {
             recover_gpu();
         }
@@ -2483,13 +2496,13 @@ private:
                 if (wp == TIMER_VIDEO) {
                     if (!window_can_render_live(visible(), minimized_) || !video_.active()) {
                         KillTimer(hwnd, TIMER_VIDEO);
+                    } else if (video_.is_playing()) {
+                        start_video_timer();
                     } else if (target_.ready()) {
                         const auto st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
                         if (st == MediaTickStatus::FrameReady) {
                             if (preview_rect_.right > preview_rect_.left) invalidate_rect(preview_rect_);
                             if (video_bar_rect_.right > video_bar_rect_.left) invalidate_rect(video_bar_rect_);
-                        } else if (video_.is_playing() && video_bar_rect_.right > video_bar_rect_.left) {
-                            invalidate_rect(video_bar_rect_);
                         }
                         if (!video_.needs_timer()) KillTimer(hwnd, TIMER_VIDEO);
                     }

@@ -275,6 +275,27 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     return static_cast<uint16_t>(std::clamp(cs, 2u, 100u));
 }
 
+/// Exact rational Media Foundation timestamp (in 100ns units) for frame index `frame_idx` at `fps`.
+[[nodiscard]] constexpr int64_t frame_index_to_100ns(uint64_t frame_idx, uint32_t fps) noexcept {
+    const uint64_t denom = (fps > 0u) ? static_cast<uint64_t>(fps) : 1ull;
+    return static_cast<int64_t>((frame_idx * 10'000'000ull) / denom);
+}
+
+/// Exact rational deadline offset (in nanoseconds) for frame index `frame_idx` at `fps`.
+[[nodiscard]] constexpr int64_t frame_index_to_ns(uint64_t frame_idx, uint32_t fps) noexcept {
+    const uint64_t denom = (fps > 0u) ? static_cast<uint64_t>(fps) : 1ull;
+    return static_cast<int64_t>((frame_idx * 1'000'000'000ull) / denom);
+}
+
+/// Resolves the next frame slot index for drift-free CFR pacing with A/V sync protection.
+/// When on time (or slightly behind by <= 1 frame), preserves exact `next_idx` on the CFR grid.
+/// If a stall causes the pipeline to fall behind by > 1 frame, advances to `wall_slot` so A/V sync never drifts.
+[[nodiscard]] constexpr uint64_t resolve_next_frame_slot(uint64_t next_idx, int64_t elapsed_ns, uint32_t fps) noexcept {
+    if (elapsed_ns <= 0 || fps == 0u) return next_idx;
+    const uint64_t wall_slot = (static_cast<uint64_t>(elapsed_ns) * static_cast<uint64_t>(fps)) / 1'000'000'000ull;
+    return (wall_slot > next_idx + 1ull) ? wall_slot : next_idx;
+}
+
 struct RectI {
     int left = 0;
     int top = 0;

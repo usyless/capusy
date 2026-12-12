@@ -618,6 +618,16 @@ static void test_recording_logic() {
     CHECK(gif_frame_delay_cs(20) == 5u);
     CHECK(gif_frame_delay_cs(30) == 3u);
 
+    // Exact rational frame timestamps and drift-free slot resolution
+    CHECK(frame_index_to_100ns(0, 60) == 0);
+    CHECK(frame_index_to_100ns(60, 60) == 10'000'000);
+    CHECK(frame_index_to_100ns(144, 144) == 10'000'000);
+    CHECK(frame_index_to_100ns(240, 240) == 10'000'000);
+    CHECK(frame_index_to_ns(120, 120) == 1'000'000'000);
+    CHECK(resolve_next_frame_slot(5, 83'333'333, 60) == 5u);
+    CHECK(resolve_next_frame_slot(5, 100'000'000, 60) == 5u);  // <= 1 frame late keeps exact CFR slot
+    CHECK(resolve_next_frame_slot(5, 130'000'000, 60) == 7u);  // > 1 frame stall catches up for A/V sync
+
     // GIF detection helper
     CHECK(is_gif_capture("GIF", "C:\\clip.mp4"));
     CHECK(is_gif_capture("", "C:\\clip.gif"));

@@ -125,6 +125,47 @@ struct CodecEncoderSupport {
     return probe_video_encoder_support(MFVideoFormat_AV1);
 }
 
+/// High-resolution frame pacer using Windows 10 1803+ `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (~0.5 ms granularity)
+/// plus a brief final yield window so 60–240 FPS recordings hit accurate frame intervals without global `timeBeginPeriod`.
+class HighResFramePacer {
+public:
+    HighResFramePacer() noexcept {
+        timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+    }
+
+    void wait_until(std::chrono::steady_clock::time_point deadline, const std::atomic<bool>& stop_flag) noexcept {
+        using namespace std::chrono;
+        constexpr auto SPIN_WINDOW = microseconds{500};
+        constexpr auto MAX_SLICE = milliseconds{25};
+        for (;;) {
+            if (stop_flag.load(std::memory_order_acquire)) return;
+            const auto now = steady_clock::now();
+            if (now >= deadline) return;
+            const auto rem = deadline - now;
+            if (timer_ && rem > SPIN_WINDOW) {
+                const auto sleep_dur = std::min(rem - SPIN_WINDOW, duration_cast<steady_clock::duration>(MAX_SLICE));
+                const auto sleep_100ns = duration_cast<nanoseconds>(sleep_dur).count() / 100ll;
+                if (sleep_100ns > 0) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -sleep_100ns;
+                    if (SetWaitableTimerEx(timer_.get(), &due, 0, nullptr, nullptr, nullptr, 0)) {
+                        WaitForSingleObject(timer_.get(), INFINITE);
+                        continue;
+                    }
+                }
+            }
+            if (rem > milliseconds{2}) {
+                std::this_thread::sleep_until(std::min(deadline, now + milliseconds{10}));
+            } else {
+                YieldProcessor();
+            }
+        }
+    }
+
+private:
+    wil::unique_handle timer_;
+};
+
 /// Native Windows Media Foundation (MP4 H.264/HEVC/AV1 + AAC, WMV9 + WMA) and WIC Animated GIF region screen recorder.
 /// Zero external binaries; captures video via Windows.Graphics.Capture + Direct3D 11 GPU pipeline (zero-copy DXGI NV12
 /// for hardware MP4 encoding, GPU-scaled staging readback for SW/WMV/GIF) and desktop/mic audio via WASAPI.
@@ -676,6 +717,7 @@ private:
 
         if (has_audio) {
             audio_thread = std::jthread([&, t0, desktop_ok, mic_ok, audio_stream_idx, actual_audio_sr, actual_audio_ch] {
+                (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 const ulp::win::COMWrapper<false> audio_com{static_cast<DWORD>(COINIT_MULTITHREADED)};
                 const uint32_t chunk_frames = std::max<uint32_t>(256u, actual_audio_sr / 50u); // 20 ms chunks
                 StereoFloatFifo desktop_fifo{actual_audio_sr};
@@ -766,79 +808,84 @@ private:
             });
         }
 
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        HighResFramePacer pacer;
+
         const DWORD frame_bytes = surface.frame_bytes();
-        const LONGLONG frame_dur_100ns = 10'000'000ll / static_cast<LONGLONG>(fps);
-        const auto frame_period = std::chrono::microseconds{1'000'000 / fps};
-        auto next_tick = t0;
+        uint64_t next_slot = 0;
         uint64_t frames_written = 0;
+        LONGLONG last_ts_100ns = -1;
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             const auto now = std::chrono::steady_clock::now();
-            const LONGLONG ts_100ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count() / 100ll;
+            const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count();
+            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
+            const LONGLONG ts_100ns = frame_index_to_100ns(slot, fps);
+            const LONGLONG frame_dur_100ns = std::max<LONGLONG>(1ll, frame_index_to_100ns(slot + 1ull, fps) - ts_100ns);
 
             surface.update_from_monitors();
 
             wil::com_ptr<IMFMediaBuffer> buf;
             wil::com_ptr<IMFSample> sample;
 
-            if (using_dxgi_nv12) {
-                if (!res.first_frame) {
-                    res.first_frame = surface.copy_first_frame();
-                }
-                if (const auto nv12_tex = surface.render_nv12_frame()) {
-                    if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_tex.get(), 0, FALSE, &buf)) && buf &&
-                        SUCCEEDED(MFCreateSample(&sample)) && sample) {
-                        DWORD contig_len = (w * h * 3u) / 2u;
-                        if (const auto buf2d = buf.try_query<IMF2DBuffer>()) {
-                            (void)buf2d->GetContiguousLength(&contig_len);
-                        }
-                        buf->SetCurrentLength(contig_len);
-                        sample->AddBuffer(buf.get());
-                        sample->SetSampleTime(ts_100ns);
-                        sample->SetSampleDuration(frame_dur_100ns);
-                        HRESULT wr_hr = E_FAIL;
-                        {
-                            const std::scoped_lock lk{writer_mx};
-                            wr_hr = writer->WriteSample(video_stream_idx, sample.get());
-                        }
-                        if (SUCCEEDED(wr_hr)) {
-                            ++frames_written;
+            if (ts_100ns > last_ts_100ns) {
+                if (using_dxgi_nv12) {
+                    if (!res.first_frame) {
+                        res.first_frame = surface.copy_first_frame();
+                    }
+                    if (const auto nv12_tex = surface.render_nv12_frame()) {
+                        if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_tex.get(), 0, FALSE, &buf)) && buf &&
+                            SUCCEEDED(MFCreateSample(&sample)) && sample) {
+                            DWORD contig_len = (w * h * 3u) / 2u;
+                            if (const auto buf2d = buf.try_query<IMF2DBuffer>()) {
+                                (void)buf2d->GetContiguousLength(&contig_len);
+                            }
+                            buf->SetCurrentLength(contig_len);
+                            sample->AddBuffer(buf.get());
+                            sample->SetSampleTime(ts_100ns);
+                            sample->SetSampleDuration(frame_dur_100ns);
+                            HRESULT wr_hr = E_FAIL;
+                            {
+                                const std::scoped_lock lk{writer_mx};
+                                wr_hr = writer->WriteSample(video_stream_idx, sample.get());
+                            }
+                            if (SUCCEEDED(wr_hr)) {
+                                last_ts_100ns = ts_100ns;
+                                ++frames_written;
+                            }
                         }
                     }
-                }
-            } else if (surface.readback_cpu_bgra()) {
-                if (!res.first_frame) {
-                    res.first_frame = surface.copy_first_frame();
-                }
-                if (SUCCEEDED(MFCreateMemoryBuffer(frame_bytes, &buf)) && buf &&
-                    SUCCEEDED(MFCreateSample(&sample)) && sample) {
-                    BYTE* dst_ptr = nullptr;
-                    if (SUCCEEDED(buf->Lock(&dst_ptr, nullptr, nullptr)) && dst_ptr) {
-                        std::memcpy(dst_ptr, surface.cpu_bits(), frame_bytes);
-                        buf->Unlock();
-                        buf->SetCurrentLength(frame_bytes);
-                        sample->AddBuffer(buf.get());
-                        sample->SetSampleTime(ts_100ns);
-                        sample->SetSampleDuration(frame_dur_100ns);
-                        HRESULT wr_hr = E_FAIL;
-                        {
-                            const std::scoped_lock lk{writer_mx};
-                            wr_hr = writer->WriteSample(video_stream_idx, sample.get());
-                        }
-                        if (SUCCEEDED(wr_hr)) {
-                            ++frames_written;
+                } else if (surface.readback_cpu_bgra()) {
+                    if (!res.first_frame) {
+                        res.first_frame = surface.copy_first_frame();
+                    }
+                    if (SUCCEEDED(MFCreateMemoryBuffer(frame_bytes, &buf)) && buf &&
+                        SUCCEEDED(MFCreateSample(&sample)) && sample) {
+                        BYTE* dst_ptr = nullptr;
+                        if (SUCCEEDED(buf->Lock(&dst_ptr, nullptr, nullptr)) && dst_ptr) {
+                            std::memcpy(dst_ptr, surface.cpu_bits(), frame_bytes);
+                            buf->Unlock();
+                            buf->SetCurrentLength(frame_bytes);
+                            sample->AddBuffer(buf.get());
+                            sample->SetSampleTime(ts_100ns);
+                            sample->SetSampleDuration(frame_dur_100ns);
+                            HRESULT wr_hr = E_FAIL;
+                            {
+                                const std::scoped_lock lk{writer_mx};
+                                wr_hr = writer->WriteSample(video_stream_idx, sample.get());
+                            }
+                            if (SUCCEEDED(wr_hr)) {
+                                last_ts_100ns = ts_100ns;
+                                ++frames_written;
+                            }
                         }
                     }
                 }
             }
 
-            next_tick += frame_period;
-            const auto after = std::chrono::steady_clock::now();
-            if (next_tick > after) {
-                std::this_thread::sleep_until(next_tick);
-            } else {
-                next_tick = after;
-            }
+            next_slot = slot + 1ull;
+            const auto next_deadline = t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)};
+            pacer.wait_until(next_deadline, stop_requested_);
         }
 
         if (audio_thread.joinable()) audio_thread.join();
@@ -950,27 +997,24 @@ private:
         surface.wait_initial_frames(stop_requested_, 600u);
 
         const auto t0 = std::chrono::steady_clock::now();
-        const auto frame_period = std::chrono::microseconds{1'000'000 / fps};
         const uint16_t nominal_delay_cs = gif_frame_delay_cs(fps);
         const WICBitmapDitherType dither = cfg.gif_dither ? WICBitmapDitherTypeErrorDiffusion : WICBitmapDitherTypeNone;
         const UINT stride = w * 4u;
         const UINT frame_bytes = surface.frame_bytes();
 
-        auto next_tick = t0;
+        HighResFramePacer pacer;
+        uint64_t next_slot = 0;
         auto prev_capture_time = t0;
         uint64_t frames_written = 0;
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             const auto cap_time = std::chrono::steady_clock::now();
+            const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(cap_time - t0).count();
+            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
             surface.update_from_monitors();
             if (!surface.readback_cpu_bgra()) {
-                next_tick += frame_period;
-                const auto after = std::chrono::steady_clock::now();
-                if (next_tick > after) {
-                    std::this_thread::sleep_until(next_tick);
-                } else {
-                    next_tick = after;
-                }
+                next_slot = slot + 1ull;
+                pacer.wait_until(t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)}, stop_requested_);
                 continue;
             }
             if (!res.first_frame) {
@@ -1024,13 +1068,8 @@ private:
                 }
             }
 
-            next_tick += frame_period;
-            const auto after = std::chrono::steady_clock::now();
-            if (next_tick > after) {
-                std::this_thread::sleep_until(next_tick);
-            } else {
-                next_tick = after;
-            }
+            next_slot = slot + 1ull;
+            pacer.wait_until(t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)}, stop_requested_);
         }
 
         const auto end_time = std::chrono::steady_clock::now();
