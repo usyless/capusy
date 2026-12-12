@@ -76,9 +76,7 @@ public:
 
     void set_modal_sizemove(bool active) noexcept {
         modal_sizemove_ = active;
-        if (hwnd_ && video_.active() && (video_.is_playing() || video_.needs_timer())) {
-            start_video_timer();
-        }
+        sync_video_timer();
     }
 
     void show() {
@@ -139,7 +137,7 @@ public:
         }
 
         const HWND h = hwnd_;
-        KillTimer(h, TIMER_VIDEO);
+        set_video_timer(false);
         if (async_drops_.empty()) KillTimer(h, TIMER_DROP);
         KillTimer(h, TIMER_CARET);
         KillTimer(h, TIMER_SEARCH);
@@ -185,6 +183,7 @@ public:
         in_sizemove_ = false;
         minimized_ = false;
         scrubbing_video_ = false;
+        scrub_ratio_ = 0.0f;
         drag_pending_ = false;
         anim_active_ = false;
         full_dirty_ = true;
@@ -210,7 +209,9 @@ public:
 
     void close_video_if_matching(std::wstring_view path) noexcept {
         if (video_.active() && video_.path() == path) {
+            scrubbing_video_ = false;
             video_.close();
+            set_video_timer(false);
         }
     }
 
@@ -919,9 +920,10 @@ private:
 
     void sync_preview_media() {
         reset_preview_zoom();
+        scrubbing_video_ = false;
         if (!focused_row_) {
             video_.close();
-            if (hwnd_) KillTimer(hwnd_, TIMER_VIDEO);
+            set_video_timer(false);
             return;
         }
         const CaptureEntry& e = focused_row_->entry;
@@ -929,11 +931,11 @@ private:
         if (is_playable_video(e)) {
             if (visible() && sh_.gfx.d3d()) {
                 video_.open(wpath, sh_.gfx.d3d(), sh_.gfx.epoch(), true);
-                start_video_timer();
+                sync_video_timer();
             }
         } else {
             video_.close();
-            if (hwnd_) KillTimer(hwnd_, TIMER_VIDEO);
+            set_video_timer(false);
             sh_.previews.request(static_cast<uint64_t>(e.id), wpath, 2048);
         }
     }
@@ -1084,13 +1086,66 @@ private:
         if (!found) full_dirty = true;
     }
 
-    void start_video_timer() noexcept {
-        if (!hwnd_) return;
-        if (video_.is_playing() && !modal_sizemove_ && window_can_render_live(visible(), minimized_)) {
+    void set_video_timer(bool active, bool force_refresh = false) noexcept {
+        if (!hwnd_) {
+            video_timer_active_ = false;
+            return;
+        }
+        if (active) {
+            if (!video_timer_active_ || force_refresh) {
+                SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+                video_timer_active_ = true;
+            }
+        } else if (video_timer_active_) {
             KillTimer(hwnd_, TIMER_VIDEO);
+            video_timer_active_ = false;
+        }
+    }
+
+    void sync_video_timer(bool force_refresh = false) noexcept {
+        if (!hwnd_) {
+            video_timer_active_ = false;
+            return;
+        }
+        if (!window_can_render_live(visible(), minimized_) || !video_.active() || video_.failed()) {
+            set_video_timer(false);
+            return;
+        }
+        if (video_.is_playing() && !modal_sizemove_) {
+            set_video_timer(false);
             start_anim();
         } else {
-            SetTimer(hwnd_, TIMER_VIDEO, usylibpp::ui::refresh_timer_interval_ms(hwnd_), nullptr);
+            set_video_timer(video_.needs_timer(), force_refresh);
+        }
+    }
+
+    void invalidate_video_preview() {
+        if (preview_rect_.right > preview_rect_.left) invalidate_rect(preview_rect_);
+        if (video_bar_rect_.right > video_bar_rect_.left) invalidate_rect(video_bar_rect_);
+        if (preview_rect_.right <= preview_rect_.left && video_bar_rect_.right <= video_bar_rect_.left) {
+            invalidate();
+        }
+    }
+
+    void on_video_event() {
+        const bool had_frame = video_.has_frame();
+        const bool had_failed = video_.failed();
+        const bool changed = video_.process_events();
+        if (target_.ready()) {
+            const MediaTickStatus st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
+            if (st == MediaTickStatus::DeviceLost) {
+                recover_gpu();
+                return;
+            }
+            sync_video_timer();
+            if (had_frame != video_.has_frame() || had_failed != video_.failed()) {
+                invalidate();
+            } else if (st == MediaTickStatus::FrameReady || changed) {
+                invalidate_video_preview();
+            }
+        } else {
+            sync_video_timer();
+            if (changed) invalidate();
         }
     }
 
@@ -1171,19 +1226,24 @@ private:
         }
 
         if (video_.needs_recover() && sh_.gfx.d3d() && video_.recover_if_needed(sh_.gfx.d3d(), sh_.gfx.epoch())) {
-            start_video_timer();
+            sync_video_timer();
             full_dirty_ = true;
         }
-        const bool video_playing = video_.active() && video_.is_playing();
-        if (video_.active() && target_.dc()) {
+        const bool video_playing = video_.active() && !video_.failed() && video_.is_playing();
+        if (video_.active() && !video_.failed() && target_.dc()) {
             const auto st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
-            if (!full_dirty_) {
-                if (st == MediaTickStatus::FrameReady) {
+            if (st == MediaTickStatus::DeviceLost) {
+                recover_gpu();
+                return false;
+            }
+            if (st == MediaTickStatus::FrameReady) {
+                if (!full_dirty_) {
                     if (preview_rect_.right > preview_rect_.left) pending_dirty_.push_back(preview_rect_);
                     if (video_bar_rect_.right > video_bar_rect_.left) pending_dirty_.push_back(video_bar_rect_);
-                } else if (video_playing && video_bar_rect_.right > video_bar_rect_.left) {
-                    pending_dirty_.push_back(video_bar_rect_);
                 }
+                sync_video_timer();
+            } else if (!full_dirty_ && video_playing && video_bar_rect_.right > video_bar_rect_.left) {
+                pending_dirty_.push_back(video_bar_rect_);
             }
         }
 
@@ -1232,7 +1292,7 @@ private:
             }
         });
         last_tooltip_dirty_ = curr_tip_dirty;
-        anim_active_ = window_can_render_live(visible(), minimized_) && (anim || video_playing);
+        anim_active_ = window_can_render_live(visible(), minimized_) && (anim || (video_playing && !modal_sizemove_));
         if (!ok) {
             recover_gpu();
             return false;
@@ -1690,14 +1750,17 @@ private:
             cv.fill_round(vb, 10.0f, with_alpha(cv.theme().surface, 0.92f));
             cv.stroke_round(vb, 10.0f, with_alpha(cv.theme().outline_variant, 0.6f));
 
+            const bool playing = video_.is_scrubbing() ? video_.want_play() : video_.is_playing();
             draw_button(cv, hover_.alpha(IdVideoPlay), rect(vb.left + 6.0f, vb.top + 4.0f, 32.0f, 28.0f),
-                        video_.is_playing() ? glyph::pause : glyph::play, L"", IdVideoPlay, 0, 3);
+                        playing ? glyph::pause : glyph::play, L"", IdVideoPlay, 0, 3);
             draw_button(cv, hover_.alpha(IdVideoMute), rect(vb.right - 38.0f, vb.top + 4.0f, 32.0f, 28.0f),
                         video_.is_muted() ? glyph::mute : glyph::volume, L"", IdVideoMute, 0, 3);
 
             const double dur = video_.duration();
-            const double cur = video_.current_time();
-            const float ratio = dur > 0.0 ? static_cast<float>(std::clamp(cur / dur, 0.0, 1.0)) : 0.0f;
+            const double cur = scrubbing_video_ ? static_cast<double>(scrub_ratio_) * dur : video_.current_time();
+            const float ratio = scrubbing_video_
+                ? scrub_ratio_
+                : (dur > 0.0 ? static_cast<float>(std::clamp(cur / dur, 0.0, 1.0)) : 0.0f);
 
             FixedWString<48> time_lbl = format_duration_ms(static_cast<uint64_t>(cur * 1000.0));
             time_lbl.append(L" / ");
@@ -2019,17 +2082,28 @@ private:
         return {.x = GET_X_LPARAM(lp) / s, .y = GET_Y_LPARAM(lp) / s};
     }
 
-    void scrub_to_x(float x) {
+    bool scrub_to_x(float x, bool force = false) noexcept {
+        if (scrub_rect_.right <= scrub_rect_.left) return false;
         const float pad = 8.0f;
         const float l = scrub_rect_.left + pad;
         const float r = std::max(l + 4.0f, scrub_rect_.right - pad);
         const float ratio = std::clamp((x - l) / (r - l), 0.0f, 1.0f);
-        video_.seek(static_cast<double>(ratio) * video_.duration());
-        if (video_bar_rect_.right > video_bar_rect_.left) {
-            invalidate_rect(video_bar_rect_);
-        } else {
-            invalidate();
+        if (!force && ratio == scrub_ratio_) return false;
+        scrub_ratio_ = ratio;
+        const double dur = video_.duration();
+        if (dur > 0.0) {
+            video_.seek(static_cast<double>(ratio) * dur);
+            sync_video_timer();
         }
+        return true;
+    }
+
+    void end_video_scrub() {
+        if (!scrubbing_video_) return;
+        scrubbing_video_ = false;
+        video_.end_scrub();
+        sync_video_timer();
+        invalidate_video_preview();
     }
 
     void on_lbutton_down(LPARAM lp) {
@@ -2081,7 +2155,7 @@ private:
                     invalidate();
                 } else {
                     video_.toggle_play();
-                    if (video_.needs_timer()) start_video_timer();
+                    sync_video_timer();
                     if (video_bar_rect_.right > video_bar_rect_.left) {
                         invalidate_rect(video_bar_rect_);
                     } else {
@@ -2103,7 +2177,12 @@ private:
                 scrubbing_video_ = true;
                 video_.begin_scrub();
                 SetCapture(hwnd_);
-                scrub_to_x(p.x);
+                scrub_to_x(p.x, true);
+                if (video_bar_rect_.right > video_bar_rect_.left) {
+                    invalidate_rect(video_bar_rect_);
+                } else {
+                    invalidate();
+                }
                 return;
             case IdScrollbar: {
                 direct_manip_.stop();
@@ -2197,8 +2276,19 @@ private:
             return;
         }
         if (scrubbing_video_) {
-            scrub_to_x(p.x);
-            return;
+            if ((static_cast<uint16_t>(GetAsyncKeyState(VK_LBUTTON)) & 0x8000u) == 0u) {
+                end_video_scrub();
+                if (GetCapture() == hwnd_) ReleaseCapture();
+            } else {
+                if (scrub_to_x(p.x)) {
+                    if (video_bar_rect_.right > video_bar_rect_.left) {
+                        invalidate_rect(video_bar_rect_);
+                    } else {
+                        invalidate();
+                    }
+                }
+                return;
+            }
         }
         if (dragging_pv_pan_) {
             if (!preview_is_zoomed()) {
@@ -2279,10 +2369,7 @@ private:
             deferred_select_idx_ = -1;
         }
         if (scrubbing_video_) {
-            scrubbing_video_ = false;
-            video_.end_scrub();
-            if (video_.needs_timer()) start_video_timer();
-            invalidate();
+            end_video_scrub();
         }
         if (GetCapture() == hwnd_) ReleaseCapture();
     }
@@ -2384,7 +2471,7 @@ private:
                 sync_preview_media();
             } else {
                 video_.toggle_play();
-                if (video_.needs_timer()) start_video_timer();
+                sync_video_timer();
             }
             invalidate();
         }
@@ -2425,7 +2512,7 @@ private:
                 if (sh_.gfx.adapter_stale(hwnd)) {
                     recover_gpu();
                 } else {
-                    if (video_.needs_timer()) start_video_timer();
+                    sync_video_timer();
                     invalidate();
                 }
                 return 0;
@@ -2435,7 +2522,7 @@ private:
                     if (sh_.gfx.adapter_stale(hwnd)) {
                         recover_gpu();
                     } else {
-                        if (video_.needs_timer()) start_video_timer();
+                        sync_video_timer(true);
                         invalidate();
                     }
                 } else if (sh_.gfx.adapter_stale(hwnd)) {
@@ -2461,7 +2548,7 @@ private:
             case WM_SIZE:
                 minimized_ = (wp == SIZE_MINIMIZED);
                 if (minimized_) {
-                    KillTimer(hwnd, TIMER_VIDEO);
+                    set_video_timer(false);
                     sync_caret_timer();
                 } else if (visible()) {
                     (void)target_.resize(LOWORD(lp), HIWORD(lp));
@@ -2471,7 +2558,7 @@ private:
                     pending_dirty_.clear();
                     render();
                     sync_caret_timer();
-                    if (video_.needs_timer()) start_video_timer();
+                    sync_video_timer();
                 }
                 return 0;
             case WM_DPICHANGED: {
@@ -2502,31 +2589,32 @@ private:
                 on_thumbs_ready();
                 return 0;
             case WM_APP_VIDEO:
-                if (video_.process_events()) {
-                    if (window_can_render_live(visible(), minimized_) && video_.needs_timer()) start_video_timer();
-                    if (preview_rect_.right > preview_rect_.left) invalidate_rect(preview_rect_);
-                    if (video_bar_rect_.right > video_bar_rect_.left) invalidate_rect(video_bar_rect_);
-                    if (preview_rect_.right <= preview_rect_.left) invalidate();
-                }
+                on_video_event();
                 return 0;
             case WM_TIMER:
                 if (wp == TIMER_VIDEO) {
-                    if (!window_can_render_live(visible(), minimized_) || !video_.active()) {
-                        KillTimer(hwnd, TIMER_VIDEO);
+                    if (!window_can_render_live(visible(), minimized_) || !video_.active() || !video_.needs_timer()) {
+                        set_video_timer(false);
                     } else if (video_.is_playing()) {
                         if (modal_sizemove_) {
                             (void)render(false, true);
                             ValidateRect(hwnd, nullptr);
                         } else {
-                            start_video_timer();
+                            sync_video_timer();
                         }
                     } else if (target_.ready()) {
+                        const bool had_frame = video_.has_frame();
                         const auto st = video_.tick(sh_.gfx.d3d(), sh_.gfx.epoch(), target_.dc());
-                        if (st == MediaTickStatus::FrameReady) {
-                            if (preview_rect_.right > preview_rect_.left) invalidate_rect(preview_rect_);
-                            if (video_bar_rect_.right > video_bar_rect_.left) invalidate_rect(video_bar_rect_);
+                        if (st == MediaTickStatus::DeviceLost) {
+                            recover_gpu();
+                        } else if (st == MediaTickStatus::FrameReady) {
+                            if (!had_frame) {
+                                invalidate();
+                            } else {
+                                invalidate_video_preview();
+                            }
                         }
-                        if (!video_.needs_timer()) KillTimer(hwnd, TIMER_VIDEO);
+                        if (!video_.needs_timer()) set_video_timer(false);
                     }
                 } else if (wp == TIMER_DROP) {
                     std::erase_if(async_drops_, [&](const wil::com_ptr<AsyncDataObject>& o) {
@@ -2627,8 +2715,12 @@ private:
                     invalidate_rect(inset(search_box_rect_, -2.0f, -2.0f));
                 }
                 break;
+            case WM_CAPTURECHANGED:
+                if (scrubbing_video_) end_video_scrub();
+                return 0;
             case WM_DESTROY:
                 direct_manip_.shutdown();
+                video_timer_active_ = false;
                 KillTimer(hwnd, TIMER_VIDEO);
                 KillTimer(hwnd, TIMER_DROP);
                 KillTimer(hwnd, TIMER_CARET);
@@ -2710,6 +2802,8 @@ private:
     D2D1_RECT_F pv_base_rect_{};
     D2D1_RECT_F pv_area_rect_{};
     bool scrubbing_video_ = false;
+    float scrub_ratio_ = 0.0f;
+    bool video_timer_active_ = false;
     bool drag_pending_ = false;
     bool dragging_out_ = false;
     int drag_idx_ = -1;
