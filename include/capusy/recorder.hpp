@@ -20,8 +20,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -811,9 +813,45 @@ private:
         (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         HighResFramePacer pacer;
 
+        // Dedicated video writer thread with a small bounded queue so synchronous IMFSinkWriter::WriteSample
+        // stalls or writer_mx contention with the audio thread never block high-FPS capture pacing.
+        constexpr size_t MAX_VIDEO_QUEUE = 8u;
+        std::mutex video_q_mx;
+        std::condition_variable video_q_cv;
+        std::deque<wil::com_ptr<IMFSample>> video_q;
+        bool video_q_done = false;
+        std::atomic<uint64_t> frames_written{0};
+
+        std::jthread video_writer_thread([&] {
+            (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            const ulp::win::COMWrapper<false> writer_com{static_cast<DWORD>(COINIT_MULTITHREADED)};
+            for (;;) {
+                wil::com_ptr<IMFSample> sample;
+                {
+                    std::unique_lock lk{video_q_mx};
+                    video_q_cv.wait(lk, [&] { return video_q_done || !video_q.empty(); });
+                    if (cancel_requested_.load(std::memory_order_acquire)) break;
+                    if (video_q.empty()) {
+                        if (video_q_done) break;
+                        continue;
+                    }
+                    sample = std::move(video_q.front());
+                    video_q.pop_front();
+                }
+                if (!sample) continue;
+                HRESULT wr_hr = E_FAIL;
+                {
+                    const std::scoped_lock lk{writer_mx};
+                    wr_hr = writer->WriteSample(video_stream_idx, sample.get());
+                }
+                if (SUCCEEDED(wr_hr)) {
+                    frames_written.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+
         const DWORD frame_bytes = surface.frame_bytes();
         uint64_t next_slot = 0;
-        uint64_t frames_written = 0;
         LONGLONG last_ts_100ns = -1;
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -823,12 +861,19 @@ private:
             const LONGLONG ts_100ns = frame_index_to_100ns(slot, fps);
             const LONGLONG frame_dur_100ns = std::max<LONGLONG>(1ll, frame_index_to_100ns(slot + 1ull, fps) - ts_100ns);
 
+            // Always drain WGC frames even if the encoder queue is full so DWM never stalls.
             surface.update_from_monitors();
 
-            wil::com_ptr<IMFMediaBuffer> buf;
-            wil::com_ptr<IMFSample> sample;
+            bool queue_full = false;
+            {
+                const std::scoped_lock lk{video_q_mx};
+                queue_full = (video_q.size() >= MAX_VIDEO_QUEUE);
+            }
 
-            if (ts_100ns > last_ts_100ns) {
+            if (!queue_full && ts_100ns > last_ts_100ns) {
+                wil::com_ptr<IMFMediaBuffer> buf;
+                wil::com_ptr<IMFSample> sample;
+
                 if (using_dxgi_nv12) {
                     if (!res.first_frame) {
                         res.first_frame = surface.copy_first_frame();
@@ -844,15 +889,6 @@ private:
                             sample->AddBuffer(buf.get());
                             sample->SetSampleTime(ts_100ns);
                             sample->SetSampleDuration(frame_dur_100ns);
-                            HRESULT wr_hr = E_FAIL;
-                            {
-                                const std::scoped_lock lk{writer_mx};
-                                wr_hr = writer->WriteSample(video_stream_idx, sample.get());
-                            }
-                            if (SUCCEEDED(wr_hr)) {
-                                last_ts_100ns = ts_100ns;
-                                ++frames_written;
-                            }
                         }
                     }
                 } else if (surface.readback_cpu_bgra()) {
@@ -869,17 +905,19 @@ private:
                             sample->AddBuffer(buf.get());
                             sample->SetSampleTime(ts_100ns);
                             sample->SetSampleDuration(frame_dur_100ns);
-                            HRESULT wr_hr = E_FAIL;
-                            {
-                                const std::scoped_lock lk{writer_mx};
-                                wr_hr = writer->WriteSample(video_stream_idx, sample.get());
-                            }
-                            if (SUCCEEDED(wr_hr)) {
-                                last_ts_100ns = ts_100ns;
-                                ++frames_written;
-                            }
+                        } else {
+                            sample.reset();
                         }
                     }
+                }
+
+                if (sample) {
+                    {
+                        const std::scoped_lock lk{video_q_mx};
+                        video_q.push_back(std::move(sample));
+                    }
+                    video_q_cv.notify_one();
+                    last_ts_100ns = ts_100ns;
                 }
             }
 
@@ -888,7 +926,14 @@ private:
             pacer.wait_until(next_deadline, stop_requested_);
         }
 
+        {
+            const std::scoped_lock lk{video_q_mx};
+            video_q_done = true;
+        }
+        video_q_cv.notify_one();
+        if (video_writer_thread.joinable()) video_writer_thread.join();
         if (audio_thread.joinable()) audio_thread.join();
+        video_q.clear();
         desktop_cap.close();
         mic_cap.close();
 
@@ -905,7 +950,8 @@ private:
             return res;
         }
 
-        if (frames_written > 0 && SUCCEEDED(writer->Finalize())) {
+        const uint64_t total_frames_written = frames_written.load(std::memory_order_relaxed);
+        if (total_frames_written > 0 && SUCCEEDED(writer->Finalize())) {
             writer.reset();
             dxgi_mgr.reset();
             surface.shutdown();
@@ -917,7 +963,7 @@ private:
             dxgi_mgr.reset();
             surface.shutdown();
             fs::remove(output_path, ec);
-            res.error = frames_written == 0
+            res.error = total_frames_written == 0
                 ? "No video frames were captured"
                 : (cfg.format == RecordFormat::Wmv ? "Failed to finalize WMV file" : "Failed to finalize MP4 file");
         }

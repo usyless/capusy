@@ -330,6 +330,7 @@ public:
     }
 
     /// Runs GPU BGRA -> NV12 (plus scaling if `scale_pct < 100`) and returns a free pooled `ID3D11Texture2D`.
+    /// Returns `nullptr` if all pooled textures are currently held by the hardware encoder (never overwrites in-use frames).
     [[nodiscard]] wil::com_ptr<ID3D11Texture2D> render_nv12_frame() {
         if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_) return nullptr;
 
@@ -343,6 +344,8 @@ public:
         if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), slot->out_view.get(), 0, 1, &stream))) {
             return nullptr;
         }
+        // Kick off GPU work immediately so the async MF encoder thread sees the completed NV12 surface without delay.
+        if (dev_.ctx) dev_.ctx->Flush();
         return slot->tex;
     }
 
@@ -644,14 +647,11 @@ private:
                 return &s;
             }
         }
-        if (nv12_pool_.size() < 16u && add_nv12_pool_slot()) {
+        if (nv12_pool_.size() < 24u && add_nv12_pool_slot()) {
             nv12_cursor_ = 0;
             return &nv12_pool_.back();
         }
-        if (n == 0) return nullptr;
-        Nv12Slot& fallback = nv12_pool_[nv12_cursor_];
-        nv12_cursor_ = (nv12_cursor_ + 1u) % n;
-        return &fallback;
+        return nullptr;
     }
 
     RECT region_{};
