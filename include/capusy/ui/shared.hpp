@@ -12,9 +12,13 @@
 #include <usylibpp/ui/system_events.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <dwmapi.h>
+#include <mutex>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <thread>
+#include <vector>
 #include <windowsx.h>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
@@ -29,6 +33,93 @@ inline constexpr UINT WM_APP_VIDEO = WM_APP + 12;
 inline constexpr UINT WM_APP_CAPTURE_SAVED = WM_APP + 13;
 inline constexpr UINT WM_APP_AUDIO_DEVICES = WM_APP + 14;
 
+inline bool delete_files_to_recycle_bin(std::span<const std::wstring> paths);
+
+/// Background STA worker that moves files to the Windows Recycle Bin off the UI thread.
+/// Rapid deletions coalesce into a single `SHFileOperationW` batch, and the destructor
+/// drains all pending paths before exiting so queued deletes are never dropped.
+class AsyncRecycleBin {
+public:
+    AsyncRecycleBin() = default;
+    AsyncRecycleBin(const AsyncRecycleBin&) = delete;
+    AsyncRecycleBin& operator=(const AsyncRecycleBin&) = delete;
+    AsyncRecycleBin(AsyncRecycleBin&&) = delete;
+    AsyncRecycleBin& operator=(AsyncRecycleBin&&) = delete;
+    ~AsyncRecycleBin() { shutdown(); }
+
+    void enqueue(std::vector<std::wstring> paths) {
+        if (paths.empty()) return;
+        {
+            const std::scoped_lock lk{mx_};
+            if (stopping_) return;
+            ensure_worker_locked();
+            pending_.reserve(pending_.size() + paths.size());
+            for (auto& p : paths) {
+                if (!p.empty()) pending_.push_back(std::move(p));
+            }
+        }
+        cv_.notify_one();
+    }
+
+    void enqueue(std::wstring path) {
+        if (path.empty()) return;
+        {
+            const std::scoped_lock lk{mx_};
+            if (stopping_) return;
+            ensure_worker_locked();
+            pending_.push_back(std::move(path));
+        }
+        cv_.notify_one();
+    }
+
+    void shutdown() noexcept {
+        {
+            const std::scoped_lock lk{mx_};
+            stopping_ = true;
+        }
+        cv_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    void ensure_worker_locked() {
+        if (worker_.joinable()) return;
+        worker_ = std::jthread([this] { run(); });
+    }
+
+    void run() {
+        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        const bool com_inited = SUCCEEDED(com_hr);
+        const auto com_guard = wil::scope_exit([com_inited] {
+            if (com_inited) CoUninitialize();
+        });
+
+        std::vector<std::wstring> batch;
+        for (;;) {
+            batch.clear();
+            {
+                std::unique_lock lk{mx_};
+                cv_.wait(lk, [this] { return stopping_ || !pending_.empty(); });
+                if (pending_.empty()) {
+                    if (stopping_) break;
+                    continue;
+                }
+                batch.swap(pending_);
+            }
+            try {
+                (void)delete_files_to_recycle_bin(batch);
+            } catch (...) { // NOLINT(bugprone-empty-catch)
+            }
+        }
+    }
+
+    std::mutex mx_;
+    std::condition_variable cv_;
+    std::vector<std::wstring> pending_;
+    bool stopping_ = false;
+    std::jthread worker_;
+};
+
 /// Shared application state (UI thread only unless noted).
 struct Shared {
     Gfx gfx;
@@ -38,6 +129,7 @@ struct Shared {
     HistoryStore history;
     Thumbs thumbs{96, false};
     Thumbs previews{4, true};
+    AsyncRecycleBin recycle_bin;
 
     std::array<HotkeyStatus, HOTKEY_COUNT> hotkey_status{};
     std::atomic<HWND> call_hwnd{nullptr};

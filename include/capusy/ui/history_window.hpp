@@ -1880,10 +1880,10 @@ private:
             paths.push_back(to_wide(item.path));
         }
         const int next_anchor = std::max(0, selection_.focus);
-        delete_entries_immediate(ids, paths, next_anchor, delete_files);
+        delete_entries_immediate(ids, std::move(paths), next_anchor, delete_files);
     }
 
-    void delete_entries_immediate(std::span<const int64_t> ids, std::span<const std::wstring> paths, int first_idx, bool delete_files) {
+    void delete_entries_immediate(std::span<const int64_t> ids, std::vector<std::wstring> paths, int first_idx, bool delete_files) {
         if (ids.empty()) return;
         if (video_.active()) {
             for (const auto& p : paths) {
@@ -1893,13 +1893,13 @@ private:
                 }
             }
         }
-        if (delete_files) {
-            (void)delete_files_to_recycle_bin(paths);
-        }
         (void)sh_.history.remove_many(ids);
         for (const int64_t id : ids) {
             sh_.thumbs.evict(static_cast<uint64_t>(id));
             sh_.previews.evict(static_cast<uint64_t>(id));
+        }
+        if (delete_files) {
+            sh_.recycle_bin.enqueue(std::move(paths));
         }
 
         reload_entries(false, false);
@@ -2171,6 +2171,8 @@ private:
             } else {
                 open_entry(selection_.focus);
             }
+        } else {
+            on_lbutton_down(lp);
         }
     }
 

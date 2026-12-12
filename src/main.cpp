@@ -246,12 +246,12 @@ private:
         toast_win_->on_delete = [this](const std::wstring& path, int64_t entry_id) {
             if (path.empty()) return;
             if (history_win_) history_win_->close_video_if_matching(path);
-            (void)delete_file_to_recycle_bin(path);
             if (entry_id > 0) {
                 (void)sh_.history.remove(entry_id);
                 sh_.thumbs.evict(static_cast<uint64_t>(entry_id));
                 sh_.previews.evict(static_cast<uint64_t>(entry_id));
             }
+            sh_.recycle_bin.enqueue(path);
             if (sh_.on_history_changed) sh_.on_history_changed();
         };
 
