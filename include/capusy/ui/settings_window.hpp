@@ -476,7 +476,7 @@ private:
             desktop_devices_ = enumerate_audio_devices(AudioFlow::Render);
             mic_devices_ = enumerate_audio_devices(AudioFlow::Capture);
             if (!codecs_probed_) {
-                hevc_available_ = is_hevc_encoder_available(true);
+                hevc_support_ = probe_video_encoder_support(MFVideoFormat_HEVC);
                 av1_support_ = probe_av1_encoder_support();
                 codecs_probed_ = true;
             }
@@ -1017,16 +1017,30 @@ private:
             case IdRecCodecH264: title = L"H.264 (AVC) — universal playback compatibility"; return true;
             case IdRecCodecHevc:
                 title = L"HEVC (H.265) — smaller files at equivalent quality";
-                subtitle = hevc_available_ ? L"HEVC encoder detected on this PC" : L"No HEVC encoder detected — falls back to H.264";
+                if (!hevc_support_.any()) {
+                    subtitle = L"No HEVC encoder detected — falls back to H.264";
+                } else if (!sh_.settings.record_hw_accel) {
+                    subtitle = hevc_support_.software
+                        ? L"Software HEVC encoder detected (GPU encoding disabled)"
+                        : L"Hardware HEVC available, but GPU encoding is disabled — falls back to H.264";
+                } else if (hevc_support_.hardware) {
+                    subtitle = L"Hardware HEVC encoder detected on this GPU";
+                } else {
+                    subtitle = L"Software HEVC encoder only (no GPU HEVC encode)";
+                }
                 return true;
             case IdRecCodecAv1:
                 title = L"AV1 — highest compression efficiency (next-gen codec)";
-                if (av1_support_.hardware) {
-                    subtitle = L"Hardware AV1 encoder detected on this GPU";
-                } else if (av1_support_.software) {
-                    subtitle = L"Software AV1 encoder only (no GPU AV1 encode) — slower on CPU";
-                } else {
+                if (!av1_support_.any()) {
                     subtitle = L"No AV1 encoder detected — falls back to HEVC / H.264";
+                } else if (!sh_.settings.record_hw_accel) {
+                    subtitle = av1_support_.software
+                        ? L"Software AV1 encoder detected (GPU encoding disabled)"
+                        : L"Hardware AV1 available, but GPU encoding is disabled — falls back to HEVC / H.264";
+                } else if (av1_support_.hardware) {
+                    subtitle = L"Hardware AV1 encoder detected on this GPU";
+                } else {
+                    subtitle = L"Software AV1 encoder only (no GPU AV1 encode) — slower on CPU";
                 }
                 return true;
             case IdRecProfBase: title = L"H.264 Baseline profile — maximum legacy compatibility"; return true;
@@ -1609,13 +1623,17 @@ private:
                         draw_button(cv, hover_.alpha(IdRecProfHigh), r, 0, L"High", IdRecProfHigh, 0, prof == H264Profile::High ? 1 : 0);
                     });
                 } else if (codec == VideoCodec::Hevc) {
-                    if (!hevc_available_) {
+                    if (!hevc_support_.any()) {
                         format_note = L"No HEVC encoder detected on this PC — recordings will automatically fall back to H.264.";
+                    } else if (!sh_.settings.record_hw_accel && !hevc_support_.software) {
+                        format_note = L"No software HEVC encoder detected (hardware encoding is disabled) — recordings will fall back to H.264.";
                     }
                 } else if (codec == VideoCodec::Av1) {
                     if (!av1_support_.any()) {
                         format_note = L"No AV1 encoder detected on this PC — recordings will automatically fall back to HEVC or H.264.";
-                    } else if (!av1_support_.hardware) {
+                    } else if (!sh_.settings.record_hw_accel && !av1_support_.software) {
+                        format_note = L"No software AV1 encoder detected (hardware encoding is disabled) — recordings will fall back to HEVC or H.264.";
+                    } else if (sh_.settings.record_hw_accel && !av1_support_.hardware) {
                         format_note = L"No GPU hardware AV1 encoder detected — will use CPU software AV1 (slower) or fall back to HEVC/H.264 if unavailable.";
                     }
                 }
@@ -2794,6 +2812,8 @@ private:
                 sh_.settings.record_hw_accel = !sh_.settings.record_hw_accel;
                 sh_.save();
                 sync_state(true);
+                full_dirty_ = true;
+                pending_dirty_.clear();
                 start_anim();
                 return;
             case IdToggleRecFragMp4:
@@ -3346,7 +3366,7 @@ private:
     D2D1_RECT_F desktop_drop_r_{};
     D2D1_RECT_F mic_drop_r_{};
     bool codecs_probed_ = false;
-    bool hevc_available_ = false;
+    CodecEncoderSupport hevc_support_{};
     CodecEncoderSupport av1_support_{};
     TextField fps_field_;
     D2D1_RECT_F fps_input_r_{};
