@@ -401,8 +401,15 @@ public:
             mw_ptr->refresh_hz = usylibpp::ui::monitor_refresh_hz(mi.hmon);
             mw_ptr->refresh_period_qpc = query_monitor_refresh_period_qpc(mi.hmon, mw_ptr->refresh_hz);
 
+            // Frozen-frame overlays are 100% opaque, so use an opaque HWND flip swapchain
+            // (`CreateSwapChainForHwnd` + `DXGI_ALPHA_MODE_IGNORE`) to let Windows promote them to
+            // Hardware Independent Flip; keep DirectComposition only when the live desktop shows through.
+            const bool opaque_overlay = freeze_frame && capture_.has_value();
+            const DWORD ex_style = opaque_overlay
+                ? (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
+                : (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP);
             mw_ptr->hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                ex_style,
                 REGION_OVERLAY_CLASS, L"capusy overlay",
                 WS_POPUP,
                 mi.rect.left, mi.rect.top, mw, mh,
@@ -411,8 +418,16 @@ public:
                 cancel();
                 return false;
             }
+            if (opaque_overlay) {
+                const BOOL disable_transitions = TRUE;
+                (void)DwmSetWindowAttribute(mw_ptr->hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                                            &disable_transitions, sizeof(disable_transitions));
+                const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_DONOTROUND;
+                (void)DwmSetWindowAttribute(mw_ptr->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                            &corner, sizeof(corner));
+            }
             MonitorWindow& mw_ref = *monitors_.emplace_back(std::move(mw_ptr));
-            if (!mw_ref.target.attach(sh_.gfx, mw_ref.hwnd)) {
+            if (!mw_ref.target.attach(sh_.gfx, mw_ref.hwnd, false, opaque_overlay)) {
                 cancel();
                 return false;
             }
