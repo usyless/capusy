@@ -403,7 +403,9 @@ public:
 
             // Frozen-frame overlays are 100% opaque, so use an opaque HWND flip swapchain
             // (`CreateSwapChainForHwnd` + `DXGI_ALPHA_MODE_IGNORE`) to let Windows promote them to
-            // Hardware Independent Flip; keep DirectComposition only when the live desktop shows through.
+            // Hardware Independent Flip. For live-desktop transparent overlays, use a 3-buffer
+            // `FLIP_DISCARD` DirectComposition swapchain so DWM can drop superseded frames instead
+            // of stalling sequentially behind transient static overlays (e.g. OS notifications).
             const bool opaque_overlay = freeze_frame && capture_.has_value();
             const DWORD ex_style = opaque_overlay
                 ? (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
@@ -427,7 +429,10 @@ public:
                                             &corner, sizeof(corner));
             }
             MonitorWindow& mw_ref = *monitors_.emplace_back(std::move(mw_ptr));
-            if (!mw_ref.target.attach(sh_.gfx, mw_ref.hwnd, false, opaque_overlay)) {
+            const auto swap_mode = opaque_overlay
+                ? WindowTarget::SwapChainMode::OpaqueHwnd
+                : WindowTarget::SwapChainMode::CompositionDiscard;
+            if (!mw_ref.target.attach(sh_.gfx, mw_ref.hwnd, false, swap_mode)) {
                 cancel();
                 return false;
             }
