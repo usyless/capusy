@@ -123,7 +123,7 @@ public:
     }
 
     int run() {
-        return usylibpp::ui::run_vsync_message_loop(settings_win_, history_win_);
+        return usylibpp::ui::run_vsync_message_loop(settings_win_, history_win_, region_overlay_);
     }
 
     void shutdown() {

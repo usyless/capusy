@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -19,7 +18,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <thread>
 #include <vector>
 
 namespace capusy::ui {
@@ -214,20 +212,6 @@ inline void render_annotation(ID2D1DeviceContext6* dc, ID2D1Factory* factory, ID
     }
 }
 
-/// Queries the current display refresh rate (Hz) for `hmon`, falling back to 60 Hz.
-[[nodiscard]] inline uint32_t query_monitor_refresh_hz(HMONITOR hmon) noexcept {
-    if (!hmon) return 60u;
-    MONITORINFOEXW mi{};
-    mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(hmon, &mi)) return 60u;
-    DEVMODEW dm{};
-    dm.dmSize = sizeof(dm);
-    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1u) {
-        return dm.dmDisplayFrequency;
-    }
-    return 60u;
-}
-
 /// Per-monitor frozen-frame region capture & annotation overlay.
 /// Uses ONE borderless topmost Direct2D window per HMONITOR (instead of one giant SM_XVIRTUALSCREEN window)
 /// so mixed-DPI monitors render at crisp native DPI, never exceed GPU texture limits, and avoid wasting VRAM
@@ -249,6 +233,53 @@ public:
 
     [[nodiscard]] bool active() const noexcept { return !monitors_.empty(); }
     [[nodiscard]] OverlayMode mode() const noexcept { return mode_; }
+    [[nodiscard]] bool wants_vsync_frame() const noexcept { return !monitors_.empty(); }
+
+    void present_vsync_frame(bool use_vsync) {
+        if (monitors_.empty()) return;
+
+        if (use_vsync) {
+            if (pacer_next_qpc_ == 0) {
+                advance_pacer_target(qpc_now(), *active_cursor_monitor());
+            }
+            if (!wait_until_pacer_tick()) return;
+        }
+
+        if (loupe_dirty_) {
+            loupe_dirty_ = false;
+            for (const auto& m : monitors_) {
+                queue_loupe_dirty_rects(*m);
+            }
+        }
+
+        MonitorWindow* cursor_mw = active_cursor_monitor();
+        const int64_t present_qpc = qpc_now();
+        const int64_t pacer_period_qpc = (pacer_period_qpc_ > 0) ? pacer_period_qpc_ : cursor_mw->refresh_period_qpc;
+
+        // Present dirty non-cursor monitors first (gated to each monitor's refresh period),
+        // then present the cursor monitor immediately (`Present1(0, 0)`) at the DWM-locked QPC
+        // timestamp so AMD FreeSync / VRR can never trap `Present1(1, 0)` at a low refresh rate.
+        for (const auto& m : monitors_) {
+            if (m.get() == cursor_mw || !m->needs_present || !m->target.ready()) continue;
+            const int64_t period_qpc = m->refresh_period_qpc;
+            const int64_t min_gap_qpc = std::max<int64_t>(period_qpc / 2, period_qpc - (pacer_period_qpc / 2));
+            const int64_t elapsed_qpc = present_qpc - m->last_present_qpc;
+            if (m->last_present_qpc != 0 && elapsed_qpc < min_gap_qpc) {
+                continue;
+            }
+            if (render_monitor(*m, false, WindowTarget::PresentMode::Immediate, false)) {
+                m->last_present_qpc = present_qpc;
+            }
+        }
+
+        if (render_monitor(*cursor_mw, false, WindowTarget::PresentMode::Immediate, true)) {
+            cursor_mw->last_present_qpc = present_qpc;
+        }
+
+        if (use_vsync && !monitors_.empty()) {
+            advance_pacer_target(qpc_now(), *cursor_mw);
+        }
+    }
 
     bool start(HINSTANCE inst, OverlayMode mode, bool include_cursor) {
         cancel();
@@ -367,7 +398,8 @@ public:
             mw_ptr->owner = this;
             mw_ptr->index = monitors_.size();
             mw_ptr->info = mi;
-            mw_ptr->refresh_hz = query_monitor_refresh_hz(mi.hmon);
+            mw_ptr->refresh_hz = usylibpp::ui::monitor_refresh_hz(mi.hmon);
+            mw_ptr->refresh_period_qpc = query_monitor_refresh_period_qpc(mi.hmon, mw_ptr->refresh_hz);
 
             mw_ptr->hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -407,13 +439,15 @@ public:
             if (RegisterHotKey(primary_or_cursor_hwnd, HOTKEY_ESCAPE, MOD_NOREPEAT, VK_ESCAPE)) {
                 esc_hotkey_hwnd_ = primary_or_cursor_hwnd;
             }
-            start_vsync_pacer(primary_or_cursor_hwnd);
+            init_pacer_timer();
+            usylibpp::ui::wake_vsync_loop(primary_or_cursor_hwnd);
         }
         return true;
     }
 
     void cancel() noexcept {
-        stop_vsync_pacer();
+        close_pacer_timer();
+        loupe_dirty_ = false;
         if (esc_hotkey_hwnd_) {
             UnregisterHotKey(esc_hotkey_hwnd_, HOTKEY_ESCAPE);
             esc_hotkey_hwnd_ = nullptr;
@@ -568,7 +602,8 @@ private:
         size_t index = 0;
         MonitorInfo info{};
         uint32_t refresh_hz = 60u;
-        std::chrono::steady_clock::time_point last_present_tp{};
+        int64_t refresh_period_qpc = 0;
+        int64_t last_present_qpc = 0;
         HWND hwnd = nullptr;
         WindowTarget target;
         wil::com_ptr<ID2D1Bitmap1> frozen_bmp;
@@ -801,104 +836,218 @@ private:
         return cmw != nullptr && should_show_region_cursor_tools(*cmw);
     }
 
-    static constexpr UINT WM_OVERLAY_VSYNC = WM_APP + 0x51u;
+    [[nodiscard]] static int64_t qpc_freq() noexcept {
+        static const int64_t freq = [] noexcept {
+            LARGE_INTEGER f{};
+            (void)QueryPerformanceFrequency(&f);
+            return (f.QuadPart > 0) ? f.QuadPart : 10'000'000LL;
+        }();
+        return freq;
+    }
 
-    /// Starts a lightweight high-resolution timer pacer while the overlay is open so VRR / FreeSync /
-    /// G-Sync monitors stay at their peak refresh rate instead of dropping down when the cursor is idle.
-    /// Uses a wall-clock waitable timer (rather than `WaitForVBlank` / `DwmFlush`) so a momentary VRR
-    /// dip to 60 Hz cannot trap the pacer at 60 Hz or double-wait when driver VSync is forced on.
-    void start_vsync_pacer(HWND notify_hwnd) noexcept {
-        stop_vsync_pacer();
-        if (!notify_hwnd || monitors_.empty()) return;
+    [[nodiscard]] static int64_t qpc_now() noexcept {
+        LARGE_INTEGER c{};
+        (void)QueryPerformanceCounter(&c);
+        return c.QuadPart;
+    }
 
-        uint32_t init_hz = monitors_[0]->refresh_hz;
-        for (const auto& m : monitors_) {
-            if (rect_contains_pt(m->info.rect, cursor_vpt_)) {
-                init_hz = m->refresh_hz;
-                break;
+    [[nodiscard]] static int64_t query_monitor_refresh_period_qpc(HMONITOR hmon, uint32_t fallback_hz) noexcept {
+        const int64_t freq = qpc_freq();
+        const int64_t fallback = std::max<int64_t>(1, freq / std::max(fallback_hz, 30u));
+        if (!hmon) return fallback;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hmon, &mi)) return fallback;
+
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+        UINT32 num_paths = 0;
+        UINT32 num_modes = 0;
+        LONG rc = ERROR_INSUFFICIENT_BUFFER;
+        for (int attempt = 0; attempt < 3 && rc == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
+            rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes);
+            if (rc != ERROR_SUCCESS || num_paths == 0) return fallback;
+            try {
+                paths.resize(num_paths);
+                modes.resize(num_modes);
+            } catch (...) {
+                return fallback;
+            }
+            rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr);
+        }
+        if (rc != ERROR_SUCCESS) return fallback;
+
+        const size_t path_count = std::min<size_t>(paths.size(), num_paths);
+        for (size_t i = 0; i < path_count; ++i) {
+            const DISPLAYCONFIG_PATH_INFO& path = paths[i];
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{
+                .header = {
+                    .type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    .size = sizeof(DISPLAYCONFIG_SOURCE_DEVICE_NAME),
+                    .adapterId = path.sourceInfo.adapterId,
+                    .id = path.sourceInfo.id,
+                },
+            };
+            if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) continue;
+            if (_wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) != 0) continue;
+
+            const DISPLAYCONFIG_RATIONAL& rr = path.targetInfo.refreshRate;
+            if (rr.Numerator > 0 && rr.Denominator > 0) {
+                const double hz = static_cast<double>(rr.Numerator) / static_cast<double>(rr.Denominator);
+                if (hz >= 30.0 && hz <= 1000.0) {
+                    return std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(freq) / hz)));
+                }
+            }
+            break;
+        }
+        return fallback;
+    }
+
+    struct DwmPacerClock {
+        int64_t period_qpc = 0;
+        int64_t anchor_qpc = 0;
+        bool locked = false;
+    };
+
+    /// Queries DWM's exact refresh period and VBlank phase when it matches the active monitor
+    /// (or is an integer multiple of it, e.g. 240 Hz primary + 120 Hz secondary). Rejects
+    /// samples deviating more than ±2% from the monitor's nominal refresh rate so a momentary
+    /// VRR dip cannot pull the pacer down.
+    [[nodiscard]] static DwmPacerClock resolve_dwm_pacer_clock(int64_t nominal_period_qpc) noexcept {
+        DwmPacerClock out{.period_qpc = std::max<int64_t>(1, nominal_period_qpc)};
+        DWM_TIMING_INFO ti{};
+        ti.cbSize = sizeof(ti);
+        if (FAILED(DwmGetCompositionTimingInfo(nullptr, &ti)) ||
+            ti.qpcRefreshPeriod == 0 || ti.qpcVBlank == 0) {
+            return out;
+        }
+        const auto dwm_period = static_cast<int64_t>(ti.qpcRefreshPeriod);
+        const int64_t tol = std::max<int64_t>(1, out.period_qpc / 50); // ±2%
+        if (std::abs(dwm_period - out.period_qpc) <= tol) {
+            out.period_qpc = dwm_period;
+            // Target ~25% past VBlank (~1.0 ms at 240 Hz), leaving ~3.1 ms before DWM's next VBlank latch.
+            out.anchor_qpc = static_cast<int64_t>(ti.qpcVBlank) + (dwm_period / 4);
+            out.locked = true;
+            return out;
+        }
+        if (dwm_period > 0 && dwm_period < out.period_qpc) {
+            const int64_t mult = (out.period_qpc + (dwm_period / 2)) / dwm_period;
+            if (mult >= 2 && mult <= 8 && std::abs((dwm_period * mult) - out.period_qpc) <= tol) {
+                out.period_qpc = dwm_period * mult;
+                out.anchor_qpc = static_cast<int64_t>(ti.qpcVBlank) + (dwm_period / 4);
+                out.locked = true;
             }
         }
-        pacer_hz_.store(std::max(init_hz, 30u), std::memory_order_release);
+        return out;
+    }
 
-        vsync_stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!vsync_stop_event_) return;
-
-        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!timer) {
-            timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-        }
-        if (!timer) {
-            CloseHandle(vsync_stop_event_);
-            vsync_stop_event_ = nullptr;
-            return;
-        }
-
-        vsync_stop_.store(false, std::memory_order_release);
-        vsync_pending_.store(false, std::memory_order_release);
-        const HANDLE stop_ev = vsync_stop_event_;
-        try {
-            vsync_thread_ = std::thread([this, notify_hwnd, stop_ev, timer] {
-                const std::array<HANDLE, 2> handles = {stop_ev, timer};
-                uint32_t last_hz = std::max(pacer_hz_.load(std::memory_order_acquire), 30u);
-                auto period = std::chrono::nanoseconds(1'000'000'000LL / last_hz);
-                auto next_tick = std::chrono::steady_clock::now() + period;
-                while (!vsync_stop_.load(std::memory_order_acquire)) {
-                    const uint32_t cur_hz = std::max(pacer_hz_.load(std::memory_order_acquire), 30u);
-                    const auto now = std::chrono::steady_clock::now();
-                    if (cur_hz != last_hz) {
-                        last_hz = cur_hz;
-                        period = std::chrono::nanoseconds(1'000'000'000LL / cur_hz);
-                        next_tick = now + period;
-                    } else if (next_tick <= now) {
-                        next_tick = now + period;
-                    }
-                    const auto rem_100ns = std::max<int64_t>(
-                        1, std::chrono::duration_cast<std::chrono::nanoseconds>(next_tick - now).count() / 100);
-                    LARGE_INTEGER due{};
-                    due.QuadPart = -rem_100ns;
-                    if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-                        break;
-                    }
-                    const DWORD wait_rc = WaitForMultipleObjects(2u, handles.data(), FALSE, INFINITE);
-                    if (wait_rc != WAIT_OBJECT_0 + 1u || vsync_stop_.load(std::memory_order_acquire)) {
-                        break;
-                    }
-                    next_tick += period;
-                    if (!vsync_pending_.exchange(true, std::memory_order_acq_rel)) {
-                        PostMessageW(notify_hwnd, WM_OVERLAY_VSYNC, 0, 0);
-                    }
-                }
-                CloseHandle(timer);
-            });
-        } catch (...) {
-            CloseHandle(timer);
-            CloseHandle(vsync_stop_event_);
-            vsync_stop_event_ = nullptr;
-            vsync_stop_.store(true, std::memory_order_release);
+    void init_pacer_timer() noexcept {
+        close_pacer_timer();
+        pacer_timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!pacer_timer_) {
+            pacer_timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
         }
     }
 
-    void stop_vsync_pacer() noexcept {
-        vsync_stop_.store(true, std::memory_order_release);
-        if (vsync_stop_event_) {
-            SetEvent(vsync_stop_event_);
+    void close_pacer_timer() noexcept {
+        if (pacer_timer_) {
+            CloseHandle(pacer_timer_);
+            pacer_timer_ = nullptr;
         }
-        if (vsync_thread_.joinable()) {
-            vsync_thread_.join();
+        pacer_next_qpc_ = 0;
+        pacer_period_qpc_ = 0;
+        pacer_monitor_idx_ = std::numeric_limits<size_t>::max();
+    }
+
+    [[nodiscard]] MonitorWindow* active_cursor_monitor() const noexcept {
+        for (const auto& m : monitors_) {
+            if (rect_contains_pt(m->info.rect, cursor_vpt_)) {
+                return m.get();
+            }
         }
-        if (vsync_stop_event_) {
-            CloseHandle(vsync_stop_event_);
-            vsync_stop_event_ = nullptr;
+        return monitors_[0].get();
+    }
+
+    void advance_pacer_target(int64_t now, const MonitorWindow& cursor_mw) noexcept {
+        const DwmPacerClock clk = resolve_dwm_pacer_clock(cursor_mw.refresh_period_qpc);
+        pacer_period_qpc_ = clk.period_qpc;
+
+        if (pacer_next_qpc_ == 0 || pacer_monitor_idx_ != cursor_mw.index || (pacer_next_qpc_ + clk.period_qpc) <= now) {
+            pacer_monitor_idx_ = cursor_mw.index;
+            if (clk.locked) {
+                const int64_t diff = now - clk.anchor_qpc;
+                const int64_t k = (diff >= 0) ? ((diff / clk.period_qpc) + 1) : -((-diff - 1) / clk.period_qpc);
+                int64_t target = clk.anchor_qpc + (k * clk.period_qpc);
+                if ((target - now) < (clk.period_qpc / 4)) {
+                    target += clk.period_qpc;
+                }
+                pacer_next_qpc_ = target;
+            } else {
+                pacer_next_qpc_ = now + clk.period_qpc;
+            }
+            return;
         }
-        vsync_pending_.store(false, std::memory_order_release);
-        loupe_dirty_ = false;
+
+        int64_t next = pacer_next_qpc_ + clk.period_qpc;
+        if (clk.locked) {
+            int64_t rem = (next - clk.anchor_qpc) % clk.period_qpc;
+            if (rem < 0) rem += clk.period_qpc;
+            const int64_t err = (rem <= (clk.period_qpc / 2)) ? -rem : (clk.period_qpc - rem);
+            const int64_t max_step = std::max<int64_t>(1, clk.period_qpc / 16);
+            next += std::clamp(err / 4, -max_step, max_step);
+        }
+        pacer_next_qpc_ = next;
+    }
+
+    /// Sleeps via a high-res waitable timer + `MsgWaitForMultipleObjectsEx` (staying immediately
+    /// responsive to mouse/key/cancel input) until ~1 ms before `pacer_next_qpc_`, then finishes
+    /// with a short QPC spin so `Present1(0, 0)` lands cleanly in DWM's safe window every frame.
+    bool wait_until_pacer_tick() {
+        const auto drain_messages = [&] -> bool {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    PostQuitMessage(static_cast<int>(msg.wParam));
+                    return false;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if (monitors_.empty()) return false;
+            }
+            return true;
+        };
+
+        const int64_t freq = qpc_freq();
+        const int64_t period = (pacer_period_qpc_ > 0) ? pacer_period_qpc_ : (freq / 60);
+        const int64_t spin_margin = std::min<int64_t>(freq / 1000, period / 3); // up to 1.0 ms
+        const int64_t sleep_until = pacer_next_qpc_ - spin_margin;
+
+        const int64_t now0 = qpc_now();
+        if (now0 < sleep_until && pacer_timer_) {
+            const int64_t rem_qpc = sleep_until - now0;
+            const int64_t rem_100ns = std::max<int64_t>(
+                1, static_cast<int64_t>((static_cast<double>(rem_qpc) * 10'000'000.0) / static_cast<double>(freq)));
+            LARGE_INTEGER due{};
+            due.QuadPart = -rem_100ns;
+            if (SetWaitableTimer(pacer_timer_, &due, 0, nullptr, nullptr, FALSE)) {
+                while (qpc_now() < sleep_until) {
+                    const DWORD rc = MsgWaitForMultipleObjectsEx(1u, &pacer_timer_, 10u, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (rc == WAIT_OBJECT_0 + 1u) {
+                        if (!drain_messages()) return false;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        while (qpc_now() < pacer_next_qpc_) {
+            YieldProcessor();
+        }
+        return drain_messages();
     }
 
     void schedule_all() {
-        if (!vsync_thread_.joinable()) {
-            render_all();
-            return;
-        }
         visible_handles_mask_ = compute_visible_handles_mask();
         for (const auto& m : monitors_) {
             m->full_dirty = true;
@@ -908,11 +1057,7 @@ private:
         loupe_dirty_ = false;
     }
 
-    void schedule_monitor(MonitorWindow& mw, bool force_full = false) {
-        if (!vsync_thread_.joinable()) {
-            render_monitor(mw, force_full);
-            return;
-        }
+    static void schedule_monitor(MonitorWindow& mw, bool force_full = false) noexcept {
         if (force_full) {
             mw.full_dirty = true;
             mw.pending_dirty.clear();
@@ -920,19 +1065,11 @@ private:
         mw.needs_present = true;
     }
 
-    void schedule_loupe_monitors() {
-        if (!vsync_thread_.joinable()) {
-            render_loupe_monitors();
-            return;
-        }
+    void schedule_loupe_monitors() noexcept {
         loupe_dirty_ = true;
     }
 
     void schedule_vrect_dirty(const RECT& vrect) {
-        if (!vsync_thread_.joinable()) {
-            render_vrect_dirty(vrect);
-            return;
-        }
         const RECT clipped = rect_intersect(vrect, selection_);
         if (!rect_valid(clipped)) return;
         for (const auto& m : monitors_) {
@@ -976,52 +1113,6 @@ private:
             }
         }
         mw.needs_present = true;
-    }
-
-    void on_vsync_keepalive() {
-        vsync_pending_.store(false, std::memory_order_release);
-        if (monitors_.empty()) return;
-
-        if (loupe_dirty_) {
-            loupe_dirty_ = false;
-            for (const auto& m : monitors_) {
-                queue_loupe_dirty_rects(*m);
-            }
-        }
-
-        const MonitorWindow* cursor_mw = monitors_[0].get();
-        for (const auto& m : monitors_) {
-            if (rect_contains_pt(m->info.rect, cursor_vpt_)) {
-                cursor_mw = m.get();
-                break;
-            }
-        }
-        const uint32_t active_hz = std::max(cursor_mw->refresh_hz, 30u);
-        pacer_hz_.store(active_hz, std::memory_order_release);
-
-        const auto now = std::chrono::steady_clock::now();
-        const auto pacer_period_us = static_cast<int64_t>(1'000'000u / active_hz);
-        for (const auto& m : monitors_) {
-            if (!m->target.ready()) continue;
-            const bool is_cursor_mon = (m.get() == cursor_mw);
-            if (!m->needs_present && !is_cursor_mon) continue;
-
-            const uint32_t hz = std::max(m->refresh_hz, 30u);
-            const auto period_us = static_cast<int64_t>(1'000'000u / hz);
-            // Allow half a pacer tick of timing/render jitter so a secondary monitor (e.g. 120 Hz
-            // paced by a 240 Hz timer) never slips to the next tick (80 fps judder).
-            const int64_t min_gap_us = std::max<int64_t>(period_us / 2, period_us - (pacer_period_us / 2));
-            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - m->last_present_tp).count();
-            if (m->last_present_tp.time_since_epoch().count() != 0 && elapsed_us < min_gap_us) {
-                continue;
-            }
-
-            if (!m->needs_present) {
-                m->pending_dirty.push_back(D2D1::RectF(0.0f, 0.0f, 1.0f, 1.0f));
-            }
-            m->last_present_tp = now;
-            render_monitor(*m, false);
-        }
     }
 
     [[nodiscard]] LoupeRects compute_loupe_rects(const MonitorWindow& mw) const noexcept {
@@ -1083,60 +1174,14 @@ private:
         for (const auto& m : monitors_) {
             m->full_dirty = true;
             m->pending_dirty.clear();
-            render_monitor(*m, true);
+            (void)render_monitor(*m, true);
         }
     }
 
-    void render_loupe_monitors() {
-        for (const auto& m : monitors_) {
-            const LoupeRects lr = compute_loupe_rects(*m);
-            const bool had_any = m->last_reticle_dirty.has_value() || m->last_loupe_dirty.has_value() ||
-                                 m->last_hint_dirty.has_value() || m->last_crosshair_v_dirty.has_value() ||
-                                 m->last_crosshair_h_dirty.has_value();
-            const bool has_any = lr.reticle.has_value() || lr.card.has_value() || lr.hint.has_value() ||
-                                 lr.crosshair_v.has_value() || lr.crosshair_h.has_value();
-            if (!had_any && !has_any && m->pending_dirty.empty() && !m->full_dirty) continue;
-
-            if (!m->full_dirty) {
-                if (m->last_reticle_dirty) m->pending_dirty.push_back(*m->last_reticle_dirty);
-                if (m->last_loupe_dirty) m->pending_dirty.push_back(*m->last_loupe_dirty);
-                if (lr.reticle) m->pending_dirty.push_back(*lr.reticle);
-                if (lr.card) m->pending_dirty.push_back(*lr.card);
-                if (m->last_crosshair_v_dirty) m->pending_dirty.push_back(*m->last_crosshair_v_dirty);
-                if (m->last_crosshair_h_dirty) m->pending_dirty.push_back(*m->last_crosshair_h_dirty);
-                if (lr.crosshair_v) m->pending_dirty.push_back(*lr.crosshair_v);
-                if (lr.crosshair_h) m->pending_dirty.push_back(*lr.crosshair_h);
-                const bool hint_changed = (lr.hint.has_value() != m->last_hint_dirty.has_value()) ||
-                                          (lr.hint && m->last_hint_dirty && !rect_equal(*lr.hint, *m->last_hint_dirty));
-                if (hint_changed) {
-                    if (m->last_hint_dirty) m->pending_dirty.push_back(*m->last_hint_dirty);
-                    if (lr.hint) m->pending_dirty.push_back(*lr.hint);
-                }
-            }
-            render_monitor(*m, false);
-        }
-    }
-
-    void render_vrect_dirty(const RECT& vrect) {
-        const RECT clipped = rect_intersect(vrect, selection_);
-        if (!rect_valid(clipped)) return;
-        for (const auto& m : monitors_) {
-            const RECT mr = rect_intersect(clipped, m->info.rect);
-            if (!rect_valid(mr)) continue;
-            const float inv_s = 1.0f / m->target.scale();
-            const auto mon_x = static_cast<float>(m->info.rect.left);
-            const auto mon_y = static_cast<float>(m->info.rect.top);
-            m->pending_dirty.push_back(D2D1::RectF(
-                (static_cast<float>(mr.left) - mon_x) * inv_s,
-                (static_cast<float>(mr.top) - mon_y) * inv_s,
-                (static_cast<float>(mr.right) - mon_x) * inv_s,
-                (static_cast<float>(mr.bottom) - mon_y) * inv_s));
-            render_monitor(*m, false);
-        }
-    }
-
-    void render_monitor(MonitorWindow& mw, bool force_full = false) {
-        if (!mw.target.ready()) return;
+    bool render_monitor(MonitorWindow& mw, bool force_full = false,
+                        WindowTarget::PresentMode present_mode = WindowTarget::PresentMode::Immediate,
+                        bool keepalive = false) {
+        if (!mw.target.ready()) return false;
         const bool show_toolbar = has_selection_ && (drag_kind_ != DragKind::Creating) && (mw.index == toolbar_monitor_index());
         const bool request_full = force_full || mw.full_dirty;
 
@@ -1154,12 +1199,15 @@ private:
             if (mw.last_tooltip_dirty && (!curr_tip_dirty || !rect_equal(*mw.last_tooltip_dirty, *curr_tip_dirty))) {
                 mw.pending_dirty.push_back(*mw.last_tooltip_dirty);
             }
-            if (mw.pending_dirty.empty()) return;
+            if (mw.pending_dirty.empty()) {
+                if (!keepalive) return false;
+                mw.pending_dirty.push_back(D2D1::RectF(0.0f, 0.0f, 1.0f, 1.0f));
+            }
         } else {
             mw.pending_dirty.clear();
         }
 
-        const bool ok = mw.target.render_frame(request_full, mw.pending_dirty, WindowTarget::PresentMode::Immediate,
+        const bool ok = mw.target.render_frame(request_full, mw.pending_dirty, present_mode,
                                                [&](std::optional<D2D1_RECT_F> clip, bool full_frame) {
             std::vector<Hit>& target_hits = full_frame ? mw.hits : mw.scratch_hits;
             target_hits.clear();
@@ -1167,8 +1215,9 @@ private:
             draw_monitor(mw, cv, show_toolbar);
         });
         if (ok) {
-            if (mw.last_present_tp.time_since_epoch().count() == 0) {
-                mw.last_present_tp = std::chrono::steady_clock::now();
+            if (mw.hwnd) ValidateRect(mw.hwnd, nullptr);
+            if (mw.last_present_qpc == 0) {
+                mw.last_present_qpc = qpc_now();
             }
             mw.full_dirty = false;
             mw.needs_present = false;
@@ -1182,6 +1231,7 @@ private:
             mw.last_crosshair_v_dirty = lr.crosshair_v;
             mw.last_crosshair_h_dirty = lr.crosshair_h;
         }
+        return ok;
     }
 
     void draw_monitor(MonitorWindow& mw, Canvas& cv, bool show_toolbar) {
@@ -2392,7 +2442,7 @@ private:
             default:
                 break;
         }
-        render_all();
+        schedule_all();
     }
 
     [[nodiscard]] static size_t monitor_index_at(std::span<const MonitorInfo> mons, POINT vpt) noexcept {
@@ -2439,7 +2489,7 @@ private:
                 update_picker_sv(dip);
                 mw.pending_dirty.push_back(inset(picker_panel_rect_, -14.0f, -14.0f));
                 mw.pending_dirty.push_back(inset(color_picker_anchor_, -4.0f, -4.0f));
-                render_monitor(mw, false);
+                schedule_monitor(mw, false);
                 return;
             }
             if (h->id == IdPickerHue) {
@@ -2448,7 +2498,7 @@ private:
                 update_picker_hue(dip);
                 mw.pending_dirty.push_back(inset(picker_panel_rect_, -14.0f, -14.0f));
                 mw.pending_dirty.push_back(inset(color_picker_anchor_, -4.0f, -4.0f));
-                render_monitor(mw, false);
+                schedule_monitor(mw, false);
                 return;
             }
             on_toolbar_click(h->id, h->index);
@@ -2457,20 +2507,20 @@ private:
 
         if (color_picker_open_) {
             color_picker_open_ = false;
-            render_all();
+            schedule_all();
             return;
         }
 
         if (annotation_dropper_active_) {
             set_current_color_rgb(rgb_to_u32(sample_screen_rgb(vpt)));
             annotation_dropper_active_ = false;
-            render_all();
+            schedule_all();
             return;
         }
 
         if (open_dropdown_ != AudioDropdown::None) {
             open_dropdown_ = AudioDropdown::None;
-            render_all();
+            schedule_all();
             return;
         }
 
@@ -2486,7 +2536,7 @@ private:
             active_annotation_ = std::move(a);
             const RECT b = annotation_bounds_vpx(*active_annotation_);
             active_ann_prev_vrect_ = b;
-            render_vrect_dirty(b);
+            schedule_vrect_dirty(b);
             return;
         }
 
@@ -2501,10 +2551,10 @@ private:
                 visible_handles_mask_ = next_handles;
                 if (changed_handles != 0u) queue_handles_dirty(changed_handles);
                 if (sh_.settings.region_show_magnifier || sh_.settings.region_show_crosshairs) {
-                    render_loupe_monitors();
+                    schedule_loupe_monitors();
                 } else if (tip_vis || changed_handles != 0u) {
                     for (const auto& m : monitors_) {
-                        if (!m->pending_dirty.empty() || (tip_vis && m.get() == &mw)) render_monitor(*m, false);
+                        if (!m->pending_dirty.empty() || (tip_vis && m.get() == &mw)) schedule_monitor(*m, false);
                     }
                 }
                 return;
@@ -2519,13 +2569,12 @@ private:
         selection_ = {.left = vpt.x, .top = vpt.y, .right = vpt.x, .bottom = vpt.y};
         annotations_.clear();
         redo_stack_.clear();
-        render_all();
+        schedule_all();
     }
 
     void on_mouse_move(MonitorWindow& mw, LPARAM lp) {
         const POINT vpt = to_virtual_px(mw, lp);
         cursor_vpt_ = vpt;
-        pacer_hz_.store(std::max(mw.refresh_hz, 30u), std::memory_order_release);
         if (mode_ == OverlayMode::RecordMonitor) {
             update_cursor(mw, vpt, nullptr);
             if (hovered_monitor_idx_ != mw.index) {
@@ -2765,7 +2814,7 @@ private:
                                                                     next_snap->right != hover_snap_->right || next_snap->bottom != hover_snap_->bottom));
             if (snap_changed) {
                 hover_snap_ = next_snap;
-                render_all();
+                schedule_all();
             }
             return;
         }
@@ -2794,7 +2843,7 @@ private:
             }
             active_ann_prev_vrect_.reset();
             drag_kind_ = DragKind::None;
-            if (final_b) render_vrect_dirty(*final_b);
+            if (final_b) schedule_vrect_dirty(*final_b);
             return;
         }
 
@@ -2816,12 +2865,12 @@ private:
                 confirm_capture();
                 return;
             }
-            render_all();
+            schedule_all();
             return;
         }
 
         drag_kind_ = DragKind::None;
-        render_all();
+        schedule_all();
     }
 
     void on_key_down(UINT vk) {
@@ -2866,17 +2915,17 @@ private:
         if (vk == VK_ESCAPE) {
             if (color_picker_open_) {
                 color_picker_open_ = false;
-                render_all();
+                schedule_all();
                 return;
             }
             if (annotation_dropper_active_) {
                 annotation_dropper_active_ = false;
-                render_all();
+                schedule_all();
                 return;
             }
             if (open_dropdown_ != AudioDropdown::None) {
                 open_dropdown_ = AudioDropdown::None;
-                render_all();
+                schedule_all();
                 return;
             }
             cancel();
@@ -2890,7 +2939,7 @@ private:
         }
         if (vk == 'E' && !ctrl && !has_selection_ && mode_ == OverlayMode::Screenshot) {
             instant_capture_ = !instant_capture_;
-            render_all();
+            schedule_all();
             return;
         }
         if (vk == VK_RETURN && has_selection_ && open_dropdown_ == AudioDropdown::None) {
@@ -2924,10 +2973,9 @@ private:
         }
         for (const auto& m : monitors_) {
             m->refresh_hz = usylibpp::ui::monitor_refresh_hz(m->info.hmon);
+            m->refresh_period_qpc = query_monitor_refresh_period_qpc(m->info.hmon, m->refresh_hz);
         }
-        if (hovered_monitor_idx_ < monitors_.size()) {
-            pacer_hz_.store(std::max(monitors_[hovered_monitor_idx_]->refresh_hz, 30u), std::memory_order_release);
-        }
+        pacer_next_qpc_ = 0;
     }
 
     static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2960,11 +3008,8 @@ private:
                 on_display_change();
                 return 0;
             case WM_ERASEBKGND: return 1;
-            case WM_OVERLAY_VSYNC:
-                on_vsync_keepalive();
-                return 0;
             case WM_PAINT:
-                render_monitor(mw, true);
+                schedule_monitor(mw, true);
                 ValidateRect(hwnd, nullptr);
                 return 0;
             case WM_LBUTTONDOWN:
@@ -2988,7 +3033,7 @@ private:
                     tooltip_.clear(hwnd, TIMER_TOOLTIP, true);
                     if (tooltip_.alpha.active()) start_tooltip_anim(hwnd);
                     queue_hit_dirty(mw, old_id, old_idx, mw.pending_dirty);
-                    render_monitor(mw, false);
+                    schedule_monitor(mw, false);
                 }
                 return 0;
             case WM_TIMER:
@@ -3027,20 +3072,20 @@ private:
                 }
                 if (color_picker_open_) {
                     color_picker_open_ = false;
-                    render_all();
+                    schedule_all();
                 } else if (annotation_dropper_active_) {
                     annotation_dropper_active_ = false;
-                    render_all();
+                    schedule_all();
                 } else if (open_dropdown_ != AudioDropdown::None) {
                     open_dropdown_ = AudioDropdown::None;
-                    render_all();
+                    schedule_all();
                 } else if (has_selection_) {
                     has_selection_ = false;
                     annotations_.clear();
                     redo_stack_.clear();
                     tool_ = DrawTool::Select;
                     hover_snap_ = is_snap_active() ? hit_snap_rect(snaps_, cursor_vpt_) : std::nullopt;
-                    render_all();
+                    schedule_all();
                 } else {
                     cancel();
                 }
@@ -3069,7 +3114,7 @@ private:
                 if (static_cast<int>(wp) == HOTKEY_ESCAPE) {
                     const bool tip_vis = dismiss_tooltip();
                     on_key_down(VK_ESCAPE);
-                    if (tip_vis && active()) render_monitor(mw);
+                    if (tip_vis && active()) schedule_monitor(mw);
                     return 0;
                 }
                 break;
@@ -3082,7 +3127,7 @@ private:
                 }
                 const bool tip_vis = dismiss_tooltip();
                 on_key_down(static_cast<UINT>(wp));
-                if (tip_vis && active()) render_monitor(mw);
+                if (tip_vis && active()) schedule_monitor(mw);
                 return 0;
             }
             case WM_KEYUP: {
@@ -3172,11 +3217,10 @@ private:
     HCURSOR cursor_we_ = nullptr;
     HCURSOR current_cursor_ = nullptr;
 
-    std::thread vsync_thread_;
-    HANDLE vsync_stop_event_ = nullptr;
-    std::atomic<bool> vsync_stop_{false};
-    std::atomic<bool> vsync_pending_{false};
-    std::atomic<uint32_t> pacer_hz_{60u};
+    HANDLE pacer_timer_ = nullptr;
+    int64_t pacer_next_qpc_ = 0;
+    int64_t pacer_period_qpc_ = 0;
+    size_t pacer_monitor_idx_ = std::numeric_limits<size_t>::max();
     bool loupe_dirty_ = false;
 };
 
