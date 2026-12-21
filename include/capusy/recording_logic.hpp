@@ -314,28 +314,29 @@ struct RectI {
 }
 
 /// Maps the user-facing recording quality slider (`10..100`) and output dimensions to an
-/// effective Media Foundation `CODECAPI_AVEncCommonQuality` target (`35..95`).
+/// effective Media Foundation `CODECAPI_AVEncCommonQuality` target (`0..100`).
 ///
-/// Raw MF `AVEncCommonQuality = 10` maps to very high QP (~46+) on Microsoft's software encoder,
-/// obliterating small UI text. Mapping `10..100` onto `35..95` keeps the full slider usable, and
-/// a small-region boost (up to +12 for captures below 640×480) preserves fine detail on tiny crops
-/// where file-size cost is negligible.
+/// On Windows MF encoders (e.g. AMD AMF and Microsoft SW H.264), `AVEncCommonQuality` maps
+/// linearly from QP ~44 (at 0) down to QP ~16 (at 100). Mapping `10..100` across the full
+/// `0..100` encoder range lets low settings genuinely compress large/full-screen captures, while
+/// a smooth small-region boost (up to +42 for tiny captures below 960×540) preserves crisp UI
+/// text on small crops where the file-size cost is negligible.
 [[nodiscard]] inline uint32_t compute_effective_mf_quality(uint32_t quality, uint32_t width, uint32_t height) noexcept {
     const uint32_t q = clamp_record_quality(quality);
     const double t = static_cast<double>(q - RECORD_QUALITY_MIN) /
                      static_cast<double>(RECORD_QUALITY_MAX - RECORD_QUALITY_MIN);
-    double eff = 35.0 + (t * 60.0); // 10 -> 35, 80 -> ~82, 100 -> 95
+    double eff = t * 100.0; // 10 -> 0 (QP ~44), 50 -> ~44 (QP ~32), 80 -> ~78 (QP ~22), 100 -> 100 (QP ~16)
 
     const double area = static_cast<double>(std::max(width, 16u)) *
                         static_cast<double>(std::max(height, 16u));
-    constexpr double SMALL_REF_AREA = 640.0 * 480.0;
+    constexpr double SMALL_REF_AREA = 960.0 * 540.0;
     if (area < SMALL_REF_AREA) {
-        // Smooth log-area boost: 0 at >= 640x480, up to +12 for tiny regions (~160x120 and smaller)
+        // Smooth log-area boost: 0 at >= 960x540, up to +42 for tiny regions (~200x150 and smaller)
         const double smallness = std::clamp(std::log2(SMALL_REF_AREA / area) / 4.0, 0.0, 1.0);
-        eff += smallness * 12.0;
+        eff += smallness * 42.0;
     }
 
-    return static_cast<uint32_t>(std::clamp(std::lround(eff), 35l, 95l));
+    return static_cast<uint32_t>(std::clamp(std::lround(eff), 0l, 100l));
 }
 
 /// Estimates a resolution-, frame-rate-, and codec-aware average bitrate (in bps) for Quality
@@ -350,11 +351,11 @@ struct RectI {
     const double h = static_cast<double>(std::max(height, 16u));
 
     // Exponential quality curve anchored at 1920x1080 @ 30 FPS H.264:
-    //   Q=10 -> 1.25 Mbps, Q=50 -> ~4.65 Mbps, Q=80 -> ~12.5 Mbps, Q=100 -> 24.0 Mbps
+    //   Q=10 -> 0.80 Mbps, Q=50 -> ~3.6 Mbps, Q=80 -> ~11.3 Mbps, Q=100 -> 24.0 Mbps
     const double t = static_cast<double>(q - RECORD_QUALITY_MIN) /
                      static_cast<double>(RECORD_QUALITY_MAX - RECORD_QUALITY_MIN);
-    constexpr double BASE_1080P30_LOW_BPS = 1'250'000.0;
-    constexpr double BASE_1080P30_RATIO = 19.2; // 1.25 Mbps * 19.2 = 24.0 Mbps
+    constexpr double BASE_1080P30_LOW_BPS = 800'000.0;
+    constexpr double BASE_1080P30_RATIO = 30.0; // 0.80 Mbps * 30.0 = 24.0 Mbps
     const double base_bps = BASE_1080P30_LOW_BPS * std::pow(BASE_1080P30_RATIO, t);
 
     // Sub-linear area scaling (exponent 0.80) gives tiny regions higher bits-per-pixel for crisp
