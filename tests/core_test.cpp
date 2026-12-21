@@ -669,6 +669,25 @@ static void test_recording_logic() {
     CHECK(q10_tiny >= 40u && q10_tiny <= 44u);
     CHECK(q100_tiny == 100u);
 
+    // GPU-independent target QP and real-time calibration solver
+    CHECK(compute_target_encode_qp(10, 2560, 1440) == 44u);
+    CHECK(compute_target_encode_qp(80, 2560, 1440) == 22u);
+    CHECK(compute_target_encode_qp(100, 2560, 1440) == 16u);
+    CHECK(compute_target_encode_qp(10, 200, 150) == 32u);
+    CHECK(compute_target_encode_qp(100, 200, 150) == 16u);
+
+    // AMD-like QP range (44..16)
+    CHECK(solve_mf_quality_for_target_qp(44, 44, 16) == 0u);
+    CHECK(solve_mf_quality_for_target_qp(30, 44, 16) == 50u);
+    CHECK(solve_mf_quality_for_target_qp(16, 44, 16) == 100u);
+    // Wider NVENC/QSV-like QP range (51..10): avoids crushing Q=10 down to QP 51
+    const auto nv_q_for_44 = solve_mf_quality_for_target_qp(44, 51, 10);
+    CHECK(nv_q_for_44.has_value() && *nv_q_for_44 >= 16u && *nv_q_for_44 <= 18u);
+    // Rejects invalid / flat / non-H.264-scale QP ranges (e.g. AV1 qindex)
+    CHECK(!solve_mf_quality_for_target_qp(30, 30, 30).has_value());
+    CHECK(!solve_mf_quality_for_target_qp(30, 20, 40).has_value());
+    CHECK(!solve_mf_quality_for_target_qp(30, 200, 40).has_value());
+
     // Resolution-, FPS-, and codec-aware quality bitrate hint
     const uint32_t br_1080p30_q10 = estimate_quality_hint_bitrate_bps(10, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Mp4);
     const uint32_t br_1080p30_q50 = estimate_quality_hint_bitrate_bps(50, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Mp4);

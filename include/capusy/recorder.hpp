@@ -327,10 +327,68 @@ private:
         }
     }
 
+    /// Probes the active encoder MFT's `AVEncCommonQuality` -> `AVEncVideoEncodeQP` endpoints
+    /// (`q=0` and `q=100`) and calibrates `AVEncCommonQuality` to hit `target_qp` consistently across
+    /// AMD, NVIDIA, Intel, and Microsoft software encoders. Always restores `fallback_quality` if
+    /// the encoder does not expose a valid H.264/HEVC QP range.
+    static void calibrate_quality_mode_qp(IMFSinkWriter* writer, DWORD stream_idx,
+                                          uint32_t target_qp, uint32_t fallback_quality) noexcept {
+        wil::com_ptr<ICodecAPI> codec_api;
+        if (FAILED(writer->GetServiceForStream(stream_idx, GUID_NULL, IID_PPV_ARGS(&codec_api))) || !codec_api) {
+            return;
+        }
+
+        // Only calibrate if the encoder is actually in Quality rate-control mode.
+        {
+            VARIANT vrc{};
+            VariantInit(&vrc);
+            const HRESULT hr_rc = codec_api->GetValue(&CODECAPI_AVEncCommonRateControlMode, &vrc);
+            const bool in_quality_mode = SUCCEEDED(hr_rc) && vrc.vt == VT_UI4 &&
+                                         vrc.ulVal == eAVEncCommonRateControlMode_Quality;
+            VariantClear(&vrc);
+            if (!in_quality_mode) return;
+        }
+
+        const auto set_u32 = [&](const GUID& prop, UINT32 val) noexcept -> HRESULT {
+            VARIANT v{};
+            v.vt = VT_UI4;
+            v.ulVal = val;
+            return codec_api->SetValue(&prop, &v);
+        };
+
+        const auto probe_qp_at = [&](UINT32 q) noexcept -> std::optional<uint32_t> {
+            if (FAILED(set_u32(CODECAPI_AVEncCommonQuality, q))) return std::nullopt;
+            VARIANT vqp{};
+            VariantInit(&vqp);
+            const HRESULT hr = codec_api->GetValue(&CODECAPI_AVEncVideoEncodeQP, &vqp);
+            std::optional<uint32_t> qp;
+            if (SUCCEEDED(hr)) {
+                if (vqp.vt == VT_UI8) {
+                    qp = static_cast<uint32_t>(vqp.ullVal & 0xFFFFull);
+                } else if (vqp.vt == VT_UI4) {
+                    qp = static_cast<uint32_t>(vqp.ulVal & 0xFFFFu);
+                }
+            }
+            VariantClear(&vqp);
+            return qp;
+        };
+
+        uint32_t final_quality = fallback_quality;
+        if (const auto qp_at_0 = probe_qp_at(0u)) {
+            if (const auto qp_at_100 = probe_qp_at(100u)) {
+                if (const auto solved = solve_mf_quality_for_target_qp(target_qp, *qp_at_0, *qp_at_100)) {
+                    final_quality = *solved;
+                }
+            }
+        }
+        (void)set_u32(CODECAPI_AVEncCommonQuality, final_quality);
+    }
+
     static bool configure_video_stream(IMFSinkWriter* writer, uint32_t w, uint32_t h, uint32_t fps,
                                        const RecordingConfig& cfg, VideoCodec effective_codec, bool use_nv12_dxgi,
                                        DWORD& out_stream_idx, std::string& err) {
         const uint32_t eff_quality = compute_effective_mf_quality(cfg.quality, w, h);
+        const uint32_t target_qp = compute_target_encode_qp(cfg.quality, w, h);
         const uint32_t target_bitrate = (cfg.rate_control == RateControlMode::Quality)
             ? estimate_quality_hint_bitrate_bps(cfg.quality, w, h, fps, effective_codec, cfg.format)
             : (cfg.bitrate_mbps * 1'000'000u);
@@ -419,6 +477,12 @@ private:
                 return false;
             }
             apply_codec_api_best_effort(writer, out_stream_idx, cfg, fps, target_bitrate, eff_quality);
+        }
+
+        if (cfg.rate_control == RateControlMode::Quality &&
+            cfg.format == RecordFormat::Mp4 &&
+            effective_codec != VideoCodec::Av1) {
+            calibrate_quality_mode_qp(writer, out_stream_idx, target_qp, eff_quality);
         }
         return true;
     }

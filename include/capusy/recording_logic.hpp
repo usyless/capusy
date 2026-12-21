@@ -316,11 +316,8 @@ struct RectI {
 /// Maps the user-facing recording quality slider (`10..100`) and output dimensions to an
 /// effective Media Foundation `CODECAPI_AVEncCommonQuality` target (`0..100`).
 ///
-/// On Windows MF encoders (e.g. AMD AMF and Microsoft SW H.264), `AVEncCommonQuality` maps
-/// linearly from QP ~44 (at 0) down to QP ~16 (at 100). Mapping `10..100` across the full
-/// `0..100` encoder range lets low settings genuinely compress large/full-screen captures, while
-/// a smooth small-region boost (up to +42 for tiny captures below 960×540) preserves crisp UI
-/// text on small crops where the file-size cost is negligible.
+/// Used directly when an encoder MFT does not expose `CODECAPI_AVEncVideoEncodeQP` for real-time
+/// calibration (or for AV1, which uses a 0–255 qindex rather than H.264/HEVC 0–51 QP).
 [[nodiscard]] inline uint32_t compute_effective_mf_quality(uint32_t quality, uint32_t width, uint32_t height) noexcept {
     const uint32_t q = clamp_record_quality(quality);
     const double t = static_cast<double>(q - RECORD_QUALITY_MIN) /
@@ -337,6 +334,41 @@ struct RectI {
     }
 
     return static_cast<uint32_t>(std::clamp(std::lround(eff), 0l, 100l));
+}
+
+/// Computes a GPU-independent H.264/HEVC target QP (`16..44`) from the user quality slider
+/// (`10..100`) and output dimensions.
+///
+/// Large captures (`>= 960×540`) span QP `44` (at Q=10) down to QP `16` (at Q=100). Smaller
+/// captures receive up to a `-12` QP boost so small UI text stays sharp at negligible file size.
+[[nodiscard]] inline uint32_t compute_target_encode_qp(uint32_t quality, uint32_t width, uint32_t height) noexcept {
+    const uint32_t q = clamp_record_quality(quality);
+    const double t = static_cast<double>(q - RECORD_QUALITY_MIN) /
+                     static_cast<double>(RECORD_QUALITY_MAX - RECORD_QUALITY_MIN);
+    double qp = 44.0 - (t * 28.0); // 10 -> 44, 50 -> ~32, 80 -> ~22, 100 -> 16
+
+    const double area = static_cast<double>(std::max(width, 16u)) *
+                        static_cast<double>(std::max(height, 16u));
+    constexpr double SMALL_REF_AREA = 960.0 * 540.0;
+    if (area < SMALL_REF_AREA) {
+        const double smallness = std::clamp(std::log2(SMALL_REF_AREA / area) / 4.0, 0.0, 1.0);
+        qp -= smallness * 12.0;
+    }
+
+    return static_cast<uint32_t>(std::clamp(std::lround(qp), 16l, 44l));
+}
+
+/// Solves for the `CODECAPI_AVEncCommonQuality` (`0..100`) value that hits `target_qp` given an
+/// encoder MFT's probed QP endpoints at `AVEncCommonQuality = 0` and `100`.
+/// Returns `std::nullopt` if the encoder's reported QP range is invalid or not in H.264/HEVC `0..51` scale.
+[[nodiscard]] inline std::optional<uint32_t> solve_mf_quality_for_target_qp(
+    uint32_t target_qp, uint32_t qp_at_q0, uint32_t qp_at_q100) noexcept {
+    if (qp_at_q0 > 51u || qp_at_q0 <= qp_at_q100 || (qp_at_q0 - qp_at_q100) < 6u) {
+        return std::nullopt;
+    }
+    const auto span = static_cast<double>(qp_at_q0 - qp_at_q100);
+    const double ratio = std::clamp((static_cast<double>(qp_at_q0) - static_cast<double>(target_qp)) / span, 0.0, 1.0);
+    return static_cast<uint32_t>(std::clamp(std::lround(ratio * 100.0), 0l, 100l));
 }
 
 /// Estimates a resolution-, frame-rate-, and codec-aware average bitrate (in bps) for Quality
