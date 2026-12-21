@@ -653,6 +653,47 @@ static void test_recording_logic() {
     CHECK(!should_use_tray_recording_mode(bottom_region, work, 40)); // fits above
     CHECK(!should_use_tray_recording_mode(top_region, work, 40));    // fits below
     CHECK(should_use_tray_recording_mode(tall_region, work, 40));    // neither fits
+
+    // Effective MF quality mapping (perceptual range 35..95 + small-region boost)
+    const uint32_t q10_1080p = compute_effective_mf_quality(10, 1920, 1080);
+    const uint32_t q50_1080p = compute_effective_mf_quality(50, 1920, 1080);
+    const uint32_t q80_1080p = compute_effective_mf_quality(80, 1920, 1080);
+    const uint32_t q100_1080p = compute_effective_mf_quality(100, 1920, 1080);
+    CHECK(q10_1080p == 35u);
+    CHECK(q50_1080p > q10_1080p && q80_1080p > q50_1080p);
+    CHECK(q80_1080p >= 80u && q80_1080p <= 84u);
+    CHECK(q100_1080p == 95u);
+
+    const uint32_t q10_tiny = compute_effective_mf_quality(10, 200, 150);
+    const uint32_t q100_tiny = compute_effective_mf_quality(100, 200, 150);
+    CHECK(q10_tiny > q10_1080p);
+    CHECK(q10_tiny <= 48u);
+    CHECK(q100_tiny == 95u);
+
+    // Resolution-, FPS-, and codec-aware quality bitrate hint
+    const uint32_t br_1080p30_q10 = estimate_quality_hint_bitrate_bps(10, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Mp4);
+    const uint32_t br_1080p30_q50 = estimate_quality_hint_bitrate_bps(50, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Mp4);
+    const uint32_t br_1080p30_q80 = estimate_quality_hint_bitrate_bps(80, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Mp4);
+    const uint32_t br_1080p30_q100 = estimate_quality_hint_bitrate_bps(100, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Mp4);
+    CHECK(br_1080p30_q10 >= 1'200'000u && br_1080p30_q10 <= 1'300'000u);
+    CHECK(br_1080p30_q50 > br_1080p30_q10);
+    CHECK(br_1080p30_q80 >= 11'500'000u && br_1080p30_q80 <= 13'500'000u);
+    CHECK(br_1080p30_q100 >= 23'000'000u && br_1080p30_q100 <= 25'000'000u);
+
+    const uint32_t br_4k30_q50 = estimate_quality_hint_bitrate_bps(50, 3840, 2160, 30, VideoCodec::H264, RecordFormat::Mp4);
+    const uint32_t br_720p30_q50 = estimate_quality_hint_bitrate_bps(50, 1280, 720, 30, VideoCodec::H264, RecordFormat::Mp4);
+    const uint32_t br_tiny30_q10 = estimate_quality_hint_bitrate_bps(10, 160, 120, 30, VideoCodec::H264, RecordFormat::Mp4);
+    CHECK(br_4k30_q50 > br_1080p30_q50 && br_1080p30_q50 > br_720p30_q50);
+    CHECK(br_tiny30_q10 == 150'000u); // respects 150 kbps floor for tiny regions
+
+    const uint32_t br_1080p60_q50 = estimate_quality_hint_bitrate_bps(50, 1920, 1080, 60, VideoCodec::H264, RecordFormat::Mp4);
+    CHECK(br_1080p60_q50 > br_1080p30_q50);
+    CHECK(br_1080p60_q50 < br_1080p30_q50 * 2u); // sub-linear FPS scaling
+
+    const uint32_t br_hevc = estimate_quality_hint_bitrate_bps(50, 1920, 1080, 30, VideoCodec::Hevc, RecordFormat::Mp4);
+    const uint32_t br_av1 = estimate_quality_hint_bitrate_bps(50, 1920, 1080, 30, VideoCodec::Av1, RecordFormat::Mp4);
+    const uint32_t br_wmv = estimate_quality_hint_bitrate_bps(50, 1920, 1080, 30, VideoCodec::H264, RecordFormat::Wmv);
+    CHECK(br_av1 < br_hevc && br_hevc < br_1080p30_q50 && br_1080p30_q50 < br_wmv);
 }
 
 static void test_color_logic() {

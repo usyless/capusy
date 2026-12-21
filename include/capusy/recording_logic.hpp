@@ -313,11 +313,73 @@ struct RectI {
     return !fits_below && !fits_above;
 }
 
-/// Estimates a fallback average bitrate (in bps) for MF SinkWriter when operating in Quality rate-control mode.
-[[nodiscard]] inline uint32_t estimate_quality_hint_bitrate_bps(uint32_t quality, uint32_t fallback_mbps) noexcept {
+/// Maps the user-facing recording quality slider (`10..100`) and output dimensions to an
+/// effective Media Foundation `CODECAPI_AVEncCommonQuality` target (`35..95`).
+///
+/// Raw MF `AVEncCommonQuality = 10` maps to very high QP (~46+) on Microsoft's software encoder,
+/// obliterating small UI text. Mapping `10..100` onto `35..95` keeps the full slider usable, and
+/// a small-region boost (up to +12 for captures below 640×480) preserves fine detail on tiny crops
+/// where file-size cost is negligible.
+[[nodiscard]] inline uint32_t compute_effective_mf_quality(uint32_t quality, uint32_t width, uint32_t height) noexcept {
     const uint32_t q = clamp_record_quality(quality);
-    const uint32_t scaled_mbps = std::clamp(2u + ((q * 38u) / 100u), 2u, 45u);
-    return std::max(clamp_record_bitrate_mbps(fallback_mbps), scaled_mbps) * 1'000'000u;
+    const double t = static_cast<double>(q - RECORD_QUALITY_MIN) /
+                     static_cast<double>(RECORD_QUALITY_MAX - RECORD_QUALITY_MIN);
+    double eff = 35.0 + (t * 60.0); // 10 -> 35, 80 -> ~82, 100 -> 95
+
+    const double area = static_cast<double>(std::max(width, 16u)) *
+                        static_cast<double>(std::max(height, 16u));
+    constexpr double SMALL_REF_AREA = 640.0 * 480.0;
+    if (area < SMALL_REF_AREA) {
+        // Smooth log-area boost: 0 at >= 640x480, up to +12 for tiny regions (~160x120 and smaller)
+        const double smallness = std::clamp(std::log2(SMALL_REF_AREA / area) / 4.0, 0.0, 1.0);
+        eff += smallness * 12.0;
+    }
+
+    return static_cast<uint32_t>(std::clamp(std::lround(eff), 35l, 95l));
+}
+
+/// Estimates a resolution-, frame-rate-, and codec-aware average bitrate (in bps) for Quality
+/// rate-control mode. Used both as the MF output media type `MF_MT_AVG_BITRATE` hint and as the
+/// effective VBR bitrate if a hardware encoder MFT ignores `eAVEncCommonRateControlMode_Quality`.
+[[nodiscard]] inline uint32_t estimate_quality_hint_bitrate_bps(
+    uint32_t quality, uint32_t width, uint32_t height, uint32_t fps,
+    VideoCodec codec = VideoCodec::H264, RecordFormat fmt = RecordFormat::Mp4) noexcept {
+    const uint32_t q = clamp_record_quality(quality);
+    const uint32_t clamped_fps = clamp_record_fps(fps);
+    const double w = static_cast<double>(std::max(width, 16u));
+    const double h = static_cast<double>(std::max(height, 16u));
+
+    // Exponential quality curve anchored at 1920x1080 @ 30 FPS H.264:
+    //   Q=10 -> 1.25 Mbps, Q=50 -> ~4.65 Mbps, Q=80 -> ~12.5 Mbps, Q=100 -> 24.0 Mbps
+    const double t = static_cast<double>(q - RECORD_QUALITY_MIN) /
+                     static_cast<double>(RECORD_QUALITY_MAX - RECORD_QUALITY_MIN);
+    constexpr double BASE_1080P30_LOW_BPS = 1'250'000.0;
+    constexpr double BASE_1080P30_RATIO = 19.2; // 1.25 Mbps * 19.2 = 24.0 Mbps
+    const double base_bps = BASE_1080P30_LOW_BPS * std::pow(BASE_1080P30_RATIO, t);
+
+    // Sub-linear area scaling (exponent 0.80) gives tiny regions higher bits-per-pixel for crisp
+    // text while keeping 4K bitrates realistic (~3.0x 1080p rather than 4.0x).
+    constexpr double REF_AREA = 1920.0 * 1080.0;
+    const double area_factor = std::pow((w * h) / REF_AREA, 0.80);
+
+    // Sub-linear FPS scaling (exponent 0.75) reflects inter-frame redundancy at high refresh rates.
+    const double fps_factor = std::pow(static_cast<double>(clamped_fps) / 30.0, 0.75);
+
+    double codec_factor = 1.0;
+    if (fmt == RecordFormat::Wmv) {
+        codec_factor = 1.15;
+    } else if (codec == VideoCodec::Hevc) {
+        codec_factor = 0.75;
+    } else if (codec == VideoCodec::Av1) {
+        codec_factor = 0.65;
+    }
+
+    const double est_bps = base_bps * area_factor * fps_factor * codec_factor;
+    constexpr double MIN_BPS = 150'000.0;     // 150 kbps floor for tiny regions
+    constexpr double MAX_BPS = 100'000'000.0; // 100 Mbps ceiling for 4K high-FPS
+    return static_cast<uint32_t>(std::clamp(std::llround(est_bps),
+                                            static_cast<long long>(MIN_BPS),
+                                            static_cast<long long>(MAX_BPS)));
 }
 
 /// Returns true if a history entry's format or file extension indicates an animated GIF recording.

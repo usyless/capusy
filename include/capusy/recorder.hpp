@@ -298,33 +298,41 @@ private:
     }
 
     static void apply_codec_api_best_effort(IMFSinkWriter* writer, DWORD stream_idx,
-                                            const RecordingConfig& cfg, uint32_t fps, uint32_t bitrate) noexcept {
+                                            const RecordingConfig& cfg, uint32_t fps,
+                                            uint32_t bitrate, uint32_t eff_quality) noexcept {
         wil::com_ptr<ICodecAPI> codec_api;
         if (FAILED(writer->GetServiceForStream(stream_idx, GUID_NULL, IID_PPV_ARGS(&codec_api))) || !codec_api) {
             return;
         }
-        const auto set_u32 = [&](const GUID& prop, UINT32 val) noexcept {
+        const auto set_u32 = [&](const GUID& prop, UINT32 val) noexcept -> HRESULT {
             VARIANT v{};
             v.vt = VT_UI4;
             v.ulVal = val;
-            (void)codec_api->SetValue(&prop, &v);
+            return codec_api->SetValue(&prop, &v);
         };
-        set_u32(CODECAPI_AVEncCommonRateControlMode, to_mf_rate_control(cfg.rate_control));
         if (cfg.rate_control == RateControlMode::Quality) {
-            set_u32(CODECAPI_AVEncCommonQuality, cfg.quality);
+            const HRESULT rc_hr = set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
+            const HRESULT q_hr = SUCCEEDED(rc_hr) ? set_u32(CODECAPI_AVEncCommonQuality, eff_quality) : E_FAIL;
+            if (FAILED(rc_hr) || FAILED(q_hr)) {
+                // Encoder MFT rejected Quality mode: explicitly fall back to resolution-scaled VBR.
+                (void)set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR);
+                (void)set_u32(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+            }
         } else {
-            set_u32(CODECAPI_AVEncCommonMeanBitRate, bitrate);
+            (void)set_u32(CODECAPI_AVEncCommonRateControlMode, to_mf_rate_control(cfg.rate_control));
+            (void)set_u32(CODECAPI_AVEncCommonMeanBitRate, bitrate);
         }
         if (cfg.keyframe_s > RECORD_KEYFRAME_AUTO) {
-            set_u32(CODECAPI_AVEncMPVGOPSize, std::max<uint32_t>(1u, fps * cfg.keyframe_s));
+            (void)set_u32(CODECAPI_AVEncMPVGOPSize, std::max<uint32_t>(1u, fps * cfg.keyframe_s));
         }
     }
 
     static bool configure_video_stream(IMFSinkWriter* writer, uint32_t w, uint32_t h, uint32_t fps,
                                        const RecordingConfig& cfg, VideoCodec effective_codec, bool use_nv12_dxgi,
                                        DWORD& out_stream_idx, std::string& err) {
+        const uint32_t eff_quality = compute_effective_mf_quality(cfg.quality, w, h);
         const uint32_t target_bitrate = (cfg.rate_control == RateControlMode::Quality)
-            ? estimate_quality_hint_bitrate_bps(cfg.quality, cfg.bitrate_mbps)
+            ? estimate_quality_hint_bitrate_bps(cfg.quality, w, h, fps, effective_codec, cfg.format)
             : (cfg.bitrate_mbps * 1'000'000u);
 
         wil::com_ptr<IMFMediaType> out_type;
@@ -395,7 +403,7 @@ private:
         if (SUCCEEDED(MFCreateAttributes(&enc_params, 4)) && enc_params) {
             enc_params->SetUINT32(CODECAPI_AVEncCommonRateControlMode, to_mf_rate_control(cfg.rate_control));
             if (cfg.rate_control == RateControlMode::Quality) {
-                enc_params->SetUINT32(CODECAPI_AVEncCommonQuality, cfg.quality);
+                enc_params->SetUINT32(CODECAPI_AVEncCommonQuality, eff_quality);
             } else {
                 enc_params->SetUINT32(CODECAPI_AVEncCommonMeanBitRate, target_bitrate);
             }
@@ -410,7 +418,7 @@ private:
                 err = use_nv12_dxgi ? "Failed to configure NV12 DXGI input media type" : "Failed to configure RGB32 input media type";
                 return false;
             }
-            apply_codec_api_best_effort(writer, out_stream_idx, cfg, fps, target_bitrate);
+            apply_codec_api_best_effort(writer, out_stream_idx, cfg, fps, target_bitrate, eff_quality);
         }
         return true;
     }
