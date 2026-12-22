@@ -2062,7 +2062,11 @@ private:
         wil::com_ptr<AsyncDataObject> async_drop;
         {
             dragging_out_ = true;
-            const auto guard = wil::scope_exit([&] { dragging_out_ = false; });
+            set_modal_sizemove(true);
+            const auto guard = wil::scope_exit([&] {
+                dragging_out_ = false;
+                set_modal_sizemove(false);
+            });
             async_drop = drag_media(hwnd_, paths);
         }
         if (async_drop) {
