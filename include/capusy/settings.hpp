@@ -63,6 +63,7 @@ struct Settings {
     bool record_gif_dither = false;            // Error-diffusion dithering for GIF
     bool record_cursor = true;
     bool record_freeze_frame = false;          // Freeze screen while selecting a recording region or monitor
+    bool record_show_cancel_button = false;    // Show a Cancel (discard) button beside Stop on the recording pill
     bool record_desktop_audio = true;
     bool record_mic_audio = false;
     std::string record_desktop_device_id; // Empty = Windows default output device

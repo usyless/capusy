@@ -25,11 +25,13 @@ public:
     ~RecordingOverlay() { hide(); }
 
     std::function<void()> on_stop_clicked;
+    std::function<void()> on_cancel_clicked;
 
     bool show(HINSTANCE inst, RECT region, const RegionRecorder* recorder) {
         hide();
         recorder_ = recorder;
         region_ = region;
+        show_cancel_ = sh_.settings.record_show_cancel_button;
 
         static bool registered = false;
         if (!registered) {
@@ -87,11 +89,8 @@ public:
         if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy)) || dx == 0) dx = 96;
         const float s = static_cast<float>(dx) / 96.0f;
 
-        const bool desk_on = recorder_ && recorder_->desktop_audio_active();
-        const bool mic_on = recorder_ && recorder_->mic_audio_active();
-        const float extra_w = (desk_on ? 18.0f : 0.0f) + (mic_on ? 18.0f : 0.0f) + ((desk_on || mic_on) ? 6.0f : 0.0f);
-        const int pw = static_cast<int>(std::lround((192.0f + extra_w) * s));
-        const int ph = static_cast<int>(std::lround(40.0f * s));
+        const int pw = static_cast<int>(std::lround(pill_width_dip() * s));
+        const int ph = static_cast<int>(std::lround(PILL_H * s));
         int px = ((region.left + region.right) - pw) / 2;
         int py = region.bottom + static_cast<int>(std::lround(10.0f * s));
         if (py + ph > mi.rcWork.bottom - 8) py = region.top - ph - static_cast<int>(std::lround(10.0f * s));
@@ -129,9 +128,11 @@ public:
         decltype(pill_hits_){}.swap(pill_hits_);
         decltype(pill_scratch_hits_){}.swap(pill_scratch_hits_);
         recorder_ = nullptr;
-        hover_stop_ = false;
+        show_cancel_ = false;
+        hover_id_ = IdNone;
         pill_full_dirty_ = true;
         last_pill_sec_ = std::numeric_limits<uint64_t>::max();
+        last_pill_hover_id_ = IdNone;
     }
 
     void reset_gpu() noexcept {
@@ -145,6 +146,27 @@ public:
     [[nodiscard]] bool visible() const noexcept { return pill_hwnd_ != nullptr; }
 
 private:
+    enum PillHitId : uint8_t {
+        IdNone = 0,
+        IdStop = 1,
+        IdCancel = 2,
+    };
+
+    static constexpr float PILL_BASE_W = 192.0f;
+    static constexpr float PILL_H = 40.0f;
+    static constexpr float STOP_BTN_W = 66.0f;
+    static constexpr float CANCEL_BTN_W = 78.0f;
+    static constexpr float BTN_GAP = 6.0f;
+    static constexpr float RIGHT_MARGIN = 8.0f;
+
+    [[nodiscard]] float pill_width_dip() const noexcept {
+        const bool desk_on = recorder_ && recorder_->desktop_audio_active();
+        const bool mic_on = recorder_ && recorder_->mic_audio_active();
+        const float extra_audio = (desk_on ? 18.0f : 0.0f) + (mic_on ? 18.0f : 0.0f) + ((desk_on || mic_on) ? 6.0f : 0.0f);
+        const float extra_cancel = show_cancel_ ? (CANCEL_BTN_W + BTN_GAP) : 0.0f;
+        return PILL_BASE_W + extra_audio + extra_cancel;
+    }
+
     void ensure_stroke_style() noexcept {
         if (!sh_.gfx.d2d_factory() || dash_stroke_) return;
         static constexpr std::array<float, 2> dashes = {6.0f, 4.0f};
@@ -160,11 +182,8 @@ private:
         UINT dpi = GetDpiForWindow(pill_hwnd_);
         if (dpi == 0) dpi = GetDpiForSystem();
         const float s = static_cast<float>(dpi > 0 ? dpi : 96u) / 96.0f;
-        const bool desk_on = recorder_ && recorder_->desktop_audio_active();
-        const bool mic_on = recorder_ && recorder_->mic_audio_active();
-        const float extra_w = (desk_on ? 18.0f : 0.0f) + (mic_on ? 18.0f : 0.0f) + ((desk_on || mic_on) ? 6.0f : 0.0f);
-        const int pw = static_cast<int>(std::lround((192.0f + extra_w) * s));
-        const int ph = static_cast<int>(std::lround(40.0f * s));
+        const int pw = static_cast<int>(std::lround(pill_width_dip() * s));
+        const int ph = static_cast<int>(std::lround(PILL_H * s));
         SetWindowPos(pill_hwnd_, nullptr, 0, 0, pw, ph, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         ensure_window_on_screen(pill_hwnd_, 40.0f, 120.0f, 24.0f, true);
         if (pill_target_.ready()) {
@@ -195,6 +214,11 @@ private:
         const bool blink = ((ms / 500u) % 2u) == 0u;
         const bool need_full = force_full || pill_full_dirty_;
 
+        const float cancel_x = sz.width - RIGHT_MARGIN - CANCEL_BTN_W;
+        const float stop_x = show_cancel_
+            ? (cancel_x - BTN_GAP - STOP_BTN_W)
+            : (sz.width - RIGHT_MARGIN - STOP_BTN_W);
+
         std::array<D2D1_RECT_F, 3> dirty_rects{};
         size_t dirty_n = 0;
         if (!need_full) {
@@ -204,8 +228,8 @@ private:
             if (sec != last_pill_sec_) {
                 dirty_rects[dirty_n++] = rect(28.0f, 0.0f, 86.0f, sz.height);
             }
-            if (hover_stop_ != last_pill_hover_) {
-                dirty_rects[dirty_n++] = rect(sz.width - 76.0f, 4.0f, 70.0f, sz.height - 8.0f);
+            if (hover_id_ != last_pill_hover_id_) {
+                dirty_rects[dirty_n++] = rect(stop_x - 2.0f, 4.0f, sz.width - stop_x - 4.0f, sz.height - 8.0f);
             }
             if (dirty_n == 0) return;
         }
@@ -229,7 +253,6 @@ private:
             cv.text(lbl, rect(30.0f, 0.0f, 82.0f, sz.height), Font::MonoSmall, cv.theme().on_surface);
 
             float ix = 112.0f;
-            const float stop_x = sz.width - 74.0f;
             if (recorder_ && recorder_->desktop_audio_active() && ix + 16.0f <= stop_x - 4.0f) {
                 cv.icon(glyph::volume, rect(ix, 0.0f, 16.0f, sz.height), cv.theme().primary, Font::IconSmall);
                 ix += 18.0f;
@@ -238,14 +261,18 @@ private:
                 cv.icon(glyph::mic, rect(ix, 0.0f, 16.0f, sz.height), cv.theme().mint, Font::IconSmall);
             }
 
-            draw_button(cv, hover_stop_ ? 1.0f : 0.0f, rect(stop_x, 6.0f, 66.0f, sz.height - 12.0f),
-                        glyph::stop, L"Stop", 1, 0, 2);
+            draw_button(cv, hover_id_ == IdStop ? 1.0f : 0.0f, rect(stop_x, 6.0f, STOP_BTN_W, sz.height - 12.0f),
+                        glyph::stop, L"Stop", IdStop, 0, 2);
+            if (show_cancel_) {
+                draw_button(cv, hover_id_ == IdCancel ? 1.0f : 0.0f, rect(cancel_x, 6.0f, CANCEL_BTN_W, sz.height - 12.0f),
+                            glyph::close, L"Cancel", IdCancel, 0, 0);
+            }
         });
         if (ok) {
             pill_full_dirty_ = false;
             last_pill_sec_ = sec;
             last_pill_blink_ = blink;
-            last_pill_hover_ = hover_stop_;
+            last_pill_hover_id_ = hover_id_;
         }
     }
 
@@ -301,7 +328,7 @@ private:
             case WM_SETCURSOR:
                 if (LOWORD(lp) == HTCLIENT) {
                     POINT pt{};
-                    bool hov = self->hover_stop_;
+                    bool hov = self->hover_id_ != IdNone;
                     if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt)) {
                         const float inv_s = 1.0f / self->pill_target_.scale();
                         const D2D1_POINT_2F p{.x = static_cast<float>(pt.x) * inv_s, .y = static_cast<float>(pt.y) * inv_s};
@@ -314,10 +341,11 @@ private:
             case WM_MOUSEMOVE: {
                 const float inv_s = 1.0f / self->pill_target_.scale();
                 const D2D1_POINT_2F p{.x = GET_X_LPARAM(lp) * inv_s, .y = GET_Y_LPARAM(lp) * inv_s};
-                const bool hov = hit_test(self->pill_hits_, p) != nullptr;
-                SetCursor(hov ? self->cursor_hand_ : self->cursor_arrow_);
-                if (hov != self->hover_stop_) {
-                    self->hover_stop_ = hov;
+                const Hit* h = hit_test(self->pill_hits_, p);
+                const int hov = h ? h->id : IdNone;
+                SetCursor(hov != IdNone ? self->cursor_hand_ : self->cursor_arrow_);
+                if (hov != self->hover_id_) {
+                    self->hover_id_ = hov;
                     self->render_pill();
                 }
                 TRACKMOUSEEVENT tme{.cbSize = sizeof(tme), .dwFlags = TME_LEAVE, .hwndTrack = hwnd};
@@ -325,16 +353,20 @@ private:
                 return 0;
             }
             case WM_MOUSELEAVE:
-                if (self->hover_stop_) {
-                    self->hover_stop_ = false;
+                if (self->hover_id_ != IdNone) {
+                    self->hover_id_ = IdNone;
                     self->render_pill();
                 }
                 return 0;
             case WM_LBUTTONDOWN: {
                 const float inv_s = 1.0f / self->pill_target_.scale();
                 const D2D1_POINT_2F p{.x = GET_X_LPARAM(lp) * inv_s, .y = GET_Y_LPARAM(lp) * inv_s};
-                if (hit_test(self->pill_hits_, p) && self->on_stop_clicked) {
-                    self->on_stop_clicked();
+                if (const Hit* h = hit_test(self->pill_hits_, p)) {
+                    if (h->id == IdStop && self->on_stop_clicked) {
+                        self->on_stop_clicked();
+                    } else if (h->id == IdCancel && self->on_cancel_clicked) {
+                        self->on_cancel_clicked();
+                    }
                 }
                 return 0;
             }
@@ -356,11 +388,12 @@ private:
     std::vector<Hit> pill_scratch_hits_;
     HCURSOR cursor_arrow_ = nullptr;
     HCURSOR cursor_hand_ = nullptr;
-    bool hover_stop_ = false;
+    bool show_cancel_ = false;
+    int hover_id_ = IdNone;
     bool pill_full_dirty_ = true;
     uint64_t last_pill_sec_ = std::numeric_limits<uint64_t>::max();
     bool last_pill_blink_ = false;
-    bool last_pill_hover_ = false;
+    int last_pill_hover_id_ = IdNone;
 };
 
 } // namespace capusy::ui

@@ -249,6 +249,7 @@ private:
         region_overlay_->on_closed = [this] { schedule_idle_trim(); };
 
         rec_overlay_->on_stop_clicked = [this] { stop_recording(); };
+        rec_overlay_->on_cancel_clicked = [this] { cancel_recording(); };
 
         recorder_.on_finished = [this](RecordingResult&& res) {
             sh_.call([this, res = std::move(res)] mutable {

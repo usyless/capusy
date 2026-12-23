@@ -349,6 +349,7 @@ private:
         IdToggleRecFragMp4,
         IdToggleRecordCursor,
         IdToggleRecordFreezeFrame,
+        IdToggleRecordCancelButton,
         IdToggleRecDesktop,
         IdDropRecDesktop,
         IdToggleRecMic,
@@ -477,6 +478,7 @@ private:
         sw_toast_.set(sh_.settings.show_corner_toast ? 1.0f : 0.0f, animate);
         sw_rec_cursor_.set(sh_.settings.record_cursor ? 1.0f : 0.0f, animate);
         sw_rec_freeze_frame_.set(sh_.settings.record_freeze_frame ? 1.0f : 0.0f, animate);
+        sw_rec_cancel_button_.set(sh_.settings.record_show_cancel_button ? 1.0f : 0.0f, animate);
         sw_rec_hw_accel_.set(sh_.settings.record_hw_accel ? 1.0f : 0.0f, animate);
         sw_rec_frag_mp4_.set(sh_.settings.record_fragmented_mp4 ? 1.0f : 0.0f, animate);
         sw_rec_gif_dither_.set(sh_.settings.record_gif_dither ? 1.0f : 0.0f, animate);
@@ -548,6 +550,7 @@ private:
         check(sw_toast_, IdToggleToast);
         check(sw_rec_cursor_, IdToggleRecordCursor);
         check(sw_rec_freeze_frame_, IdToggleRecordFreezeFrame);
+        check(sw_rec_cancel_button_, IdToggleRecordCancelButton);
         check(sw_rec_hw_accel_, IdToggleRecHwAccel);
         check(sw_rec_frag_mp4_, IdToggleRecFragMp4);
         check(sw_rec_gif_dither_, IdToggleRecGifDither);
@@ -588,6 +591,7 @@ private:
         if (sw_toast_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_rec_cursor_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_rec_freeze_frame_.step(dt, 22.0f, 0.004f)) moving = true;
+        if (sw_rec_cancel_button_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_rec_hw_accel_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_rec_frag_mp4_.step(dt, 22.0f, 0.004f)) moving = true;
         if (sw_rec_gif_dither_.step(dt, 22.0f, 0.004f)) moving = true;
@@ -926,6 +930,7 @@ private:
             case IdToggleRecFragMp4:
             case IdToggleRecordCursor:
             case IdToggleRecordFreezeFrame:
+            case IdToggleRecordCancelButton:
             case IdToggleRecDesktop:
             case IdDropRecDesktop:
             case IdToggleRecMic:
@@ -1103,6 +1108,7 @@ private:
             case IdToggleRecFragMp4: title = L"Write fragmented MP4 (fMP4) chunks so recordings stay playable if interrupted"; return true;
             case IdToggleRecordCursor: title = L"Include the mouse pointer in screen recordings"; return true;
             case IdToggleRecordFreezeFrame: title = L"Freeze the screen while selecting a video recording region or monitor"; return true;
+            case IdToggleRecordCancelButton: title = L"Show a Cancel button beside Stop on the recording bar to abort and discard"; return true;
             case IdToggleRecDesktop: title = L"Capture system audio via WASAPI loopback"; return true;
             case IdDropRecDesktop:
                 title = L"Select desktop audio output device";
@@ -1836,12 +1842,15 @@ private:
 
             const std::wstring_view cur_lbl = L"Include mouse cursor in recordings";
             const std::wstring_view freeze_lbl = L"Freeze screen when selecting recording region or monitor";
+            const std::wstring_view cancel_lbl = L"Show Cancel (discard) button beside Stop during recording";
             const float cur_h = toggle_row_height(cv, cur_lbl, rw);
             const float freeze_h = toggle_row_height(cv, freeze_lbl, rw);
+            const float cancel_h = toggle_row_height(cv, cancel_lbl, rw);
             const float sep3_y = cy + 2.0f;
             const float cur_y = sep3_y + 12.0f;
             const float freeze_y = cur_y + cur_h + 6.0f;
-            const float card_h = (freeze_y + freeze_h + 16.0f) - y;
+            const float cancel_y = freeze_y + freeze_h + 6.0f;
+            const float card_h = (cancel_y + cancel_h + 16.0f) - y;
             const float next_y = card_begin(cv, x, y, w, card_h, CARD_GAP);
 
             (void)draw_header(cv, lx, y, rw, hd);
@@ -1933,6 +1942,7 @@ private:
             cv.hline(lx, lx + rw, sep3_y, with_alpha(cv.theme().outline_variant, 0.5f));
             draw_toggle_row(cv, lx, cur_y, rw, cur_h, cur_lbl, hover_.alpha(IdToggleRecordCursor), sw_rec_cursor_.value, IdToggleRecordCursor);
             draw_toggle_row(cv, lx, freeze_y, rw, freeze_h, freeze_lbl, hover_.alpha(IdToggleRecordFreezeFrame), sw_rec_freeze_frame_.value, IdToggleRecordFreezeFrame);
+            draw_toggle_row(cv, lx, cancel_y, rw, cancel_h, cancel_lbl, hover_.alpha(IdToggleRecordCancelButton), sw_rec_cancel_button_.value, IdToggleRecordCancelButton);
 
             y = next_y;
         }
@@ -2857,6 +2867,12 @@ private:
                 sync_state(true);
                 start_anim();
                 return;
+            case IdToggleRecordCancelButton:
+                sh_.settings.record_show_cancel_button = !sh_.settings.record_show_cancel_button;
+                sh_.save();
+                sync_state(true);
+                start_anim();
+                return;
             case IdToggleRecDesktop:
                 sh_.settings.record_desktop_audio = !sh_.settings.record_desktop_audio;
                 sh_.save();
@@ -3362,6 +3378,7 @@ private:
     AnimFloat sw_toast_;
     AnimFloat sw_rec_cursor_;
     AnimFloat sw_rec_freeze_frame_;
+    AnimFloat sw_rec_cancel_button_;
     AnimFloat sw_rec_hw_accel_;
     AnimFloat sw_rec_frag_mp4_;
     AnimFloat sw_rec_gif_dither_;
