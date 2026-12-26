@@ -65,8 +65,26 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
     out.h = static_cast<UINT>(vh);
     const size_t pixel_count = static_cast<size_t>(vw) * static_cast<size_t>(vh);
     out.pixels.resize(pixel_count * 4u);
-    auto* dst32_all = reinterpret_cast<uint32_t*>(out.pixels.data());
-    std::fill(dst32_all, dst32_all + pixel_count, 0xFF000000u);
+
+    // Skip the full-buffer opaque-black fill when active monitors cover 100% of `bounds` with no dead-space gaps.
+    uint64_t covered_area = 0;
+    for (const auto& s : slots) {
+        const RECT clipped{
+            .left = std::max(s->mon.rect.left, bounds.left),
+            .top = std::max(s->mon.rect.top, bounds.top),
+            .right = std::min(s->mon.rect.right, bounds.right),
+            .bottom = std::min(s->mon.rect.bottom, bounds.bottom),
+        };
+        if (clipped.right > clipped.left && clipped.bottom > clipped.top) {
+            covered_area += static_cast<uint64_t>(clipped.right - clipped.left) *
+                            static_cast<uint64_t>(clipped.bottom - clipped.top);
+        }
+    }
+    const bool prefilled_black = (covered_area != static_cast<uint64_t>(pixel_count));
+    if (prefilled_black) {
+        auto* dst32_all = reinterpret_cast<uint32_t*>(out.pixels.data());
+        std::fill(dst32_all, dst32_all + pixel_count, 0xFF000000u);
+    }
 
     wil::com_ptr<ID3D11Texture2D> staging;
     UINT staging_w = 0;
@@ -154,6 +172,24 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
         const DWORD wait_ms = static_cast<DWORD>(std::min<ULONGLONG>(deadline - now, 100u));
         const DWORD count = static_cast<DWORD>(std::min<size_t>(wait_handles.size(), MAXIMUM_WAIT_OBJECTS));
         (void)WaitForMultipleObjects(count, wait_handles.data(), FALSE, wait_ms);
+    }
+
+    // If any monitor timed out while we skipped the upfront clear, ensure its region is opaque black.
+    if (!prefilled_black && completed < slots.size()) {
+        for (const auto& s : slots) {
+            if (s->done) continue;
+            const int x0 = std::max(0, static_cast<int>(s->mon.rect.left - bounds.left));
+            const int y0 = std::max(0, static_cast<int>(s->mon.rect.top - bounds.top));
+            const int x1 = std::min(vw, static_cast<int>(s->mon.rect.right - bounds.left));
+            const int y1 = std::min(vh, static_cast<int>(s->mon.rect.bottom - bounds.top));
+            if (x1 <= x0 || y1 <= y0) continue;
+            const size_t dst_stride = static_cast<size_t>(vw) * 4u;
+            for (int y = y0; y < y1; ++y) {
+                auto* drow = reinterpret_cast<uint32_t*>(
+                    out.pixels.data() + (static_cast<size_t>(y) * dst_stride) + (static_cast<size_t>(x0) * 4u));
+                std::fill(drow, drow + (x1 - x0), 0xFF000000u);
+            }
+        }
     }
 
     for (const auto& s : slots) s->session.stop();

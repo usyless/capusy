@@ -2204,6 +2204,13 @@ private:
 
     std::optional<Raster> compose_final_raster() {
         if (!capture_ || !has_selection_ || !rect_valid(selection_)) return std::nullopt;
+        // Fast path: full-bounds capture with no annotations moves the frozen buffer with 0 allocs / 0 copies.
+        if (annotations_.empty() &&
+            selection_.left == capture_->bounds.left && selection_.top == capture_->bounds.top &&
+            selection_.right == capture_->bounds.right && selection_.bottom == capture_->bounds.bottom &&
+            !capture_->raster.pixels.empty()) {
+            return std::move(capture_->raster);
+        }
         auto base = crop_virtual_capture(*capture_, selection_);
         if (!base) return std::nullopt;
         if (annotations_.empty()) return base;

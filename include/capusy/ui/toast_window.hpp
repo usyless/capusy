@@ -123,13 +123,13 @@ public:
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
                 (void)target_.dc()->CreateBitmap(D2D1::SizeU(raster->w, raster->h), raster->pixels.data(), raster->w * 4u, &props, &thumb_bmp_);
             } else {
-                // Fast box downsample on CPU for giant multi-monitor rasters
+                // Fast box downsample on CPU into a reusable scratch buffer for giant multi-monitor rasters
                 const auto [sw, sh_px] = fit_scaled_size(raster->w, raster->h, std::max<uint32_t>(max_side, 512u));
-                std::vector<uint8_t> small_px(static_cast<size_t>(sw) * sh_px * 4u);
+                downsample_scratch_.resize(static_cast<size_t>(sw) * sh_px * 4u);
                 for (uint32_t yy = 0; yy < sh_px; ++yy) {
                     const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * raster->h) / sh_px);
                     const uint8_t* srow = raster->pixels.data() + (static_cast<size_t>(sy) * raster->w * 4u);
-                    uint8_t* drow = small_px.data() + (static_cast<size_t>(yy) * sw * 4u);
+                    uint8_t* drow = downsample_scratch_.data() + (static_cast<size_t>(yy) * sw * 4u);
                     for (uint32_t xx = 0; xx < sw; ++xx) {
                         const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * raster->w) / sw);
                         std::memcpy(drow + (static_cast<size_t>(xx) * 4u), srow + (static_cast<size_t>(sx) * 4u), 4u);
@@ -138,7 +138,7 @@ public:
                 const auto props = D2D1::BitmapProperties1(
                     D2D1_BITMAP_OPTIONS_NONE,
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-                (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), small_px.data(), sw * 4u, &props, &thumb_bmp_);
+                (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), downsample_scratch_.data(), sw * 4u, &props, &thumb_bmp_);
             }
         }
 
@@ -295,6 +295,7 @@ public:
 
     void reset_gpu() noexcept {
         thumb_bmp_.reset();
+        std::vector<uint8_t>{}.swap(downsample_scratch_);
         target_.release();
         full_dirty_ = true;
         reset_draw_cache();
@@ -734,6 +735,7 @@ private:
     HWND hwnd_ = nullptr;
     WindowTarget target_;
     wil::com_ptr<ID2D1Bitmap1> thumb_bmp_;
+    std::vector<uint8_t> downsample_scratch_;
     std::wstring path_;
     int64_t entry_id_ = 0;
     uint64_t capture_job_id_ = 0;

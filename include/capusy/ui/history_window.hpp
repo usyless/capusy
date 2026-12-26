@@ -166,6 +166,7 @@ public:
         sh_.previews.clear();
         sh_.thumbs.clear();
         pending_bmps_.clear();
+        std::vector<uint8_t>{}.swap(pending_scale_scratch_);
         pending_rows_.clear();
         pending_rows_.shrink_to_fit();
         page_cache_.clear();
@@ -227,6 +228,9 @@ public:
     void on_capture_saved(uint64_t job_id, int64_t saved_entry_id) {
         const int64_t pending_id = -static_cast<int64_t>(job_id);
         pending_bmps_.erase(pending_id);
+        if (sh_.pending_captures.empty()) {
+            std::vector<uint8_t>{}.swap(pending_scale_scratch_);
+        }
         if (!visible()) return;
 
         int64_t preferred = 0;
@@ -313,6 +317,7 @@ public:
     void reset_gpu() {
         video_.reset_gpu();
         pending_bmps_.clear();
+        std::vector<uint8_t>{}.swap(pending_scale_scratch_);
         target_.release();
         full_dirty_ = true;
         pending_dirty_.clear();
@@ -532,17 +537,17 @@ private:
             (void)target_.dc()->CreateBitmap(D2D1::SizeU(r.w, r.h), r.pixels.data(), r.w * 4u, &props, &bmp);
         } else {
             const auto [sw, sh_px] = fit_scaled_size(r.w, r.h, MAX_SIDE);
-            std::vector<uint8_t> scaled(static_cast<size_t>(sw) * sh_px * 4u);
+            pending_scale_scratch_.resize(static_cast<size_t>(sw) * sh_px * 4u);
             for (uint32_t yy = 0; yy < sh_px; ++yy) {
                 const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * r.h) / sh_px);
                 const uint8_t* srow = r.pixels.data() + (static_cast<size_t>(sy) * r.w * 4u);
-                uint8_t* drow = scaled.data() + (static_cast<size_t>(yy) * sw * 4u);
+                uint8_t* drow = pending_scale_scratch_.data() + (static_cast<size_t>(yy) * sw * 4u);
                 for (uint32_t xx = 0; xx < sw; ++xx) {
                     const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * r.w) / sw);
                     std::memcpy(drow + (static_cast<size_t>(xx) * 4u), srow + (static_cast<size_t>(sx) * 4u), 4u);
                 }
             }
-            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scaled.data(), sw * 4u, &props, &bmp);
+            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), pending_scale_scratch_.data(), sw * 4u, &props, &bmp);
         }
         if (!bmp) return nullptr;
         ID2D1Bitmap1* raw = bmp.get();
@@ -3073,6 +3078,7 @@ private:
     std::vector<int64_t> search_ids_;
     std::vector<RowItem> pending_rows_;
     std::unordered_map<int64_t, wil::com_ptr<ID2D1Bitmap1>> pending_bmps_;
+    std::vector<uint8_t> pending_scale_scratch_;
     float loading_phase_ = 0.0f;
     mutable std::vector<CachedPage> page_cache_;
     mutable uint64_t page_clock_ = 0;

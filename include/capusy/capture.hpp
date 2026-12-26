@@ -17,9 +17,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace capusy {
@@ -352,11 +354,16 @@ inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap,
     out.w = static_cast<UINT>(cw);
     out.h = static_cast<UINT>(ch);
     const size_t pixel_count = static_cast<size_t>(cw) * static_cast<size_t>(ch);
-    out.pixels.resize(pixel_count * 4u, 0);
-    auto* dst32 = reinterpret_cast<uint32_t*>(out.pixels.data());
-    for (size_t i = 0; i < pixel_count; ++i) dst32[i] = 0xFF000000u;
+    out.pixels.resize(pixel_count * 4u);
 
     const RECT isect = rect_intersect(crop_rect, cap.bounds);
+    const bool fully_covered = rect_valid(isect) &&
+                               isect.left == crop_rect.left && isect.top == crop_rect.top &&
+                               isect.right == crop_rect.right && isect.bottom == crop_rect.bottom;
+    if (!fully_covered) {
+        auto* dst32 = reinterpret_cast<uint32_t*>(out.pixels.data());
+        std::fill(dst32, dst32 + pixel_count, 0xFF000000u);
+    }
     if (!rect_valid(isect)) return out;
 
     const int copy_w = isect.right - isect.left;
@@ -369,10 +376,15 @@ inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap,
     const size_t src_stride = static_cast<size_t>(cap.raster.w) * 4u;
     const size_t dst_stride = static_cast<size_t>(out.w) * 4u;
     const size_t row_bytes = static_cast<size_t>(copy_w) * 4u;
-    for (int y = 0; y < copy_h; ++y) {
-        const uint8_t* src = cap.raster.pixels.data() + (static_cast<size_t>(src_y0 + y) * src_stride) + (static_cast<size_t>(src_x0) * 4u);
-        uint8_t* dst = out.pixels.data() + (static_cast<size_t>(dst_y0 + y) * dst_stride) + (static_cast<size_t>(dst_x0) * 4u);
-        std::memcpy(dst, src, row_bytes);
+    if (fully_covered && src_stride == dst_stride && src_x0 == 0 && dst_x0 == 0) {
+        const uint8_t* src = cap.raster.pixels.data() + (static_cast<size_t>(src_y0) * src_stride);
+        std::memcpy(out.pixels.data(), src, row_bytes * static_cast<size_t>(copy_h));
+    } else {
+        for (int y = 0; y < copy_h; ++y) {
+            const uint8_t* src = cap.raster.pixels.data() + (static_cast<size_t>(src_y0 + y) * src_stride) + (static_cast<size_t>(src_x0) * 4u);
+            uint8_t* dst = out.pixels.data() + (static_cast<size_t>(dst_y0 + y) * dst_stride) + (static_cast<size_t>(dst_x0) * 4u);
+            std::memcpy(dst, src, row_bytes);
+        }
     }
     return out;
 }
@@ -422,9 +434,149 @@ inline fs::path make_capture_path(const fs::path& dir, std::wstring_view ext, bo
     return make_capture_path_for_time(dir, ext, dt, n, split_by_month, prefix);
 }
 
+namespace detail {
+
+/// Zero-copy COM `IStream` backed directly by a `std::vector<uint8_t>` so WIC encodes straight
+/// into the output vector without intermediate `HGLOBAL` reallocations or a final `memcpy`.
+class VectorStream final : public IStream {
+public:
+    static constexpr size_t MAX_BYTES = 512ull << 20u;
+
+    explicit VectorStream(size_t initial_reserve = 0) {
+        if (initial_reserve > 0 && initial_reserve <= MAX_BYTES) {
+            buf_.reserve(initial_reserve);
+        }
+    }
+    VectorStream(const VectorStream&) = delete;
+    VectorStream& operator=(const VectorStream&) = delete;
+    VectorStream(VectorStream&&) = delete;
+    VectorStream& operator=(VectorStream&&) = delete;
+
+    [[nodiscard]] std::vector<uint8_t> take_bytes() noexcept {
+        pos_ = 0;
+        return std::move(buf_);
+    }
+
+    IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(ISequentialStream) || riid == __uuidof(IStream)) {
+            *ppv = static_cast<IStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    IFACEMETHODIMP_(ULONG) AddRef() noexcept override {
+        return ++ref_count_;
+    }
+
+    IFACEMETHODIMP_(ULONG) Release() noexcept override {
+        const ULONG n = --ref_count_;
+        if (n == 0u) delete this;
+        return n;
+    }
+
+    IFACEMETHODIMP Read(void* pv, ULONG cb, ULONG* pcbRead) noexcept override {
+        if (pcbRead) *pcbRead = 0;
+        if (!pv && cb > 0) return STG_E_INVALIDPOINTER;
+        if (cb == 0 || pos_ >= buf_.size()) return (cb == 0) ? S_OK : S_FALSE;
+        const size_t avail = buf_.size() - pos_;
+        const size_t n = std::min<size_t>(cb, avail);
+        std::memcpy(pv, buf_.data() + pos_, n);
+        pos_ += n;
+        if (pcbRead) *pcbRead = static_cast<ULONG>(n);
+        return (n == cb) ? S_OK : S_FALSE;
+    }
+
+    IFACEMETHODIMP Write(const void* pv, ULONG cb, ULONG* pcbWritten) noexcept override {
+        if (pcbWritten) *pcbWritten = 0;
+        if (!pv && cb > 0) return STG_E_INVALIDPOINTER;
+        if (cb == 0) return S_OK;
+        if (cb > MAX_BYTES || pos_ > MAX_BYTES - cb) return STG_E_MEDIUMFULL;
+        const size_t end_pos = pos_ + cb;
+        try {
+            if (end_pos > buf_.size()) buf_.resize(end_pos);
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+        std::memcpy(buf_.data() + pos_, pv, cb);
+        pos_ = end_pos;
+        if (pcbWritten) *pcbWritten = cb;
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Seek(LARGE_INTEGER dlibMove, DWORD dwOrigin, ULARGE_INTEGER* plibNewPosition) noexcept override {
+        int64_t base = 0;
+        switch (dwOrigin) {
+            case STREAM_SEEK_SET: base = 0; break;
+            case STREAM_SEEK_CUR: base = static_cast<int64_t>(pos_); break;
+            case STREAM_SEEK_END: base = static_cast<int64_t>(buf_.size()); break;
+            default: return STG_E_INVALIDFUNCTION;
+        }
+        const int64_t target = base + dlibMove.QuadPart;
+        if (target < 0 || std::cmp_greater(target, MAX_BYTES)) return STG_E_INVALIDFUNCTION;
+        pos_ = static_cast<size_t>(target);
+        if (plibNewPosition) plibNewPosition->QuadPart = static_cast<ULONGLONG>(pos_);
+        return S_OK;
+    }
+
+    IFACEMETHODIMP SetSize(ULARGE_INTEGER libNewSize) noexcept override {
+        if (libNewSize.QuadPart > MAX_BYTES) return STG_E_MEDIUMFULL;
+        try {
+            buf_.resize(static_cast<size_t>(libNewSize.QuadPart));
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    IFACEMETHODIMP CopyTo(IStream* /*pstm*/, ULARGE_INTEGER /*cb*/, ULARGE_INTEGER* /*pcbRead*/, ULARGE_INTEGER* /*pcbWritten*/) noexcept override {
+        return E_NOTIMPL;
+    }
+
+    IFACEMETHODIMP Commit(DWORD /*grfCommitFlags*/) noexcept override {
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Revert() noexcept override {
+        return E_NOTIMPL;
+    }
+
+    IFACEMETHODIMP LockRegion(ULARGE_INTEGER /*libOffset*/, ULARGE_INTEGER /*cb*/, DWORD /*dwLockType*/) noexcept override {
+        return E_NOTIMPL;
+    }
+
+    IFACEMETHODIMP UnlockRegion(ULARGE_INTEGER /*libOffset*/, ULARGE_INTEGER /*cb*/, DWORD /*dwLockType*/) noexcept override {
+        return E_NOTIMPL;
+    }
+
+    IFACEMETHODIMP Stat(STATSTG* pstatstg, DWORD /*grfStatFlag*/) noexcept override {
+        if (!pstatstg) return STG_E_INVALIDPOINTER;
+        std::memset(pstatstg, 0, sizeof(*pstatstg));
+        pstatstg->type = STGTY_STREAM;
+        pstatstg->cbSize.QuadPart = static_cast<ULONGLONG>(buf_.size());
+        return S_OK;
+    }
+
+    IFACEMETHODIMP Clone(IStream** /*ppstm*/) noexcept override {
+        return E_NOTIMPL;
+    }
+
+private:
+    ~VectorStream() = default;
+
+    std::atomic<ULONG> ref_count_{1};
+    std::vector<uint8_t> buf_;
+    size_t pos_ = 0;
+};
+
+} // namespace detail
+
 /// Encodes a 32bpp BGRA raster into an in-memory byte buffer via WIC (PNG, JPEG, BMP, TIFF),
-/// without touching the filesystem. Uses fast `WICPngFilterSub` for PNG to keep CPU time low
-/// on multi-megapixel captures while preserving strong desktop compression.
+/// without touching the filesystem. Uses fast `WICPngFilterSub` for PNG and encodes directly
+/// into a pre-reserved `VectorStream` so zero intermediate `HGLOBAL` copies occur.
 [[nodiscard]] inline std::optional<std::vector<uint8_t>> encode_raster_image(
     const ui::Raster& raster, ImageFormat format = ImageFormat::Png,
     int quality = 90, IWICImagingFactory* shared_wic = nullptr) {
@@ -448,8 +600,13 @@ inline fs::path make_capture_path(const fs::path& dir, std::wstring_view ext, bo
         case ImageFormat::Tiff: container = GUID_ContainerFormatTiff; break;
     }
 
-    wil::com_ptr<IStream> mem_stream;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) || !mem_stream) return std::nullopt;
+    const size_t raw_bytes = static_cast<size_t>(raster.w) * raster.h * 4u;
+    const size_t est_reserve = (format == ImageFormat::Bmp)
+        ? (raw_bytes + 128u)
+        : std::clamp<size_t>(raw_bytes / 8u, 64ull << 10u, 8ull << 20u);
+    wil::com_ptr<detail::VectorStream> mem_stream;
+    mem_stream.attach(new (std::nothrow) detail::VectorStream(est_reserve));
+    if (!mem_stream) return std::nullopt;
 
     wil::com_ptr<IWICStream> stream;
     if (FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromIStream(mem_stream.get()))) return std::nullopt;
@@ -526,19 +683,8 @@ inline fs::path make_capture_path(const fs::path& dir, std::wstring_view ext, bo
     enc.reset();
     stream.reset();
 
-    STATSTG stat{};
-    if (FAILED(mem_stream->Stat(&stat, STATFLAG_NONAME))) return std::nullopt;
-    const uint64_t byte_count = stat.cbSize.QuadPart;
-    if (byte_count == 0 || byte_count > (512ull << 20u)) return std::nullopt;
-
-    HGLOBAL hglobal = nullptr;
-    if (FAILED(GetHGlobalFromStream(mem_stream.get(), &hglobal)) || !hglobal) return std::nullopt;
-    const void* ptr = GlobalLock(hglobal);
-    if (!ptr) return std::nullopt;
-    const auto unlock = wil::scope_exit([hglobal] { GlobalUnlock(hglobal); });
-
-    std::vector<uint8_t> out(static_cast<size_t>(byte_count));
-    std::memcpy(out.data(), ptr, out.size());
+    std::vector<uint8_t> out = mem_stream->take_bytes();
+    if (out.empty()) return std::nullopt;
     return out;
 }
 
