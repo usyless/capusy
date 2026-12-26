@@ -585,6 +585,11 @@ public:
         for (const auto& st : streams_) st->session.stop();
         streams_.clear();
         nv12_pool_.clear();
+        nv12_cursor_ = 0;
+        last_nv12_idx_.reset();
+        staging_nv12_tex_.reset();
+        vp_cpu_nv12_out_view_.reset();
+        cpu_nv12_tex_.reset();
         vp_nv12_.reset();
         vp_nv12_enum_.reset();
         vp_nv12_in_view_.reset();
@@ -604,6 +609,9 @@ public:
 
     [[nodiscard]] ID3D11Device* d3d_device() const noexcept { return dev_.d3d.get(); }
     [[nodiscard]] DWORD frame_bytes() const noexcept { return out_w_ * out_h_ * 4u; }
+    [[nodiscard]] DWORD frame_bytes_nv12() const noexcept {
+        return static_cast<DWORD>((static_cast<uint64_t>(out_w_) * out_h_ * 3ull) / 2ull);
+    }
 
     /// Waits briefly for each intersecting monitor to deliver its initial desktop frame so frame 0 is never black.
     void wait_initial_frames(const std::atomic<bool>& stop_requested, DWORD timeout_ms = 600u) {
@@ -637,48 +645,182 @@ public:
     }
 
     /// Drains any newly arrived frames from all monitor capture sessions onto `src_tex_` on the GPU.
-    void update_from_monitors() noexcept {
+    /// Returns true if at least one monitor delivered a new frame.
+    [[nodiscard]] bool update_from_monitors() noexcept {
+        bool any_changed = false;
         for (const auto& st : streams_) {
-            (void)drain_stream(*st);
+            if (drain_stream(*st)) any_changed = true;
         }
+        return any_changed;
     }
 
     /// Initializes the single-pass GPU BGRA -> NV12 + scaling VideoProcessor pipeline for zero-copy HW MF encoding.
     bool init_nv12_pipeline() {
-        if (vp_nv12_) return true;
-        if (!ensure_video_interfaces()) return false;
-
-        if (!create_video_processor(DXGI_FORMAT_NV12, vp_nv12_enum_, vp_nv12_, vp_nv12_in_view_, true)) {
-            return false;
-        }
+        if (!nv12_pool_.empty() && vp_nv12_) return true;
+        if (!ensure_nv12_processor()) return false;
 
         // Pre-allocate a small ring of NV12 textures so steady-state recording has zero GPU allocations.
         nv12_pool_.clear();
+        nv12_cursor_ = 0;
+        last_nv12_idx_.reset();
         nv12_pool_.reserve(8);
         for (int i = 0; i < 6; ++i) {
             if (!add_nv12_pool_slot()) break;
         }
-        return !nv12_pool_.empty();
+        if (nv12_pool_.empty()) {
+            release_nv12_pipeline();
+            return false;
+        }
+        return true;
+    }
+
+    /// Releases the DXGI NV12 GPU texture pool (and the NV12 VideoProcessor if CPU NV12 readback is not active).
+    /// Call when DXGI hardware encoding falls back to CPU recording so VRAM is freed immediately.
+    void release_nv12_pipeline() noexcept {
+        nv12_pool_.clear();
+        nv12_cursor_ = 0;
+        last_nv12_idx_.reset();
+        if (!staging_nv12_tex_) {
+            vp_nv12_.reset();
+            vp_nv12_enum_.reset();
+            vp_nv12_in_view_.reset();
+        }
     }
 
     /// Runs GPU BGRA -> NV12 (plus scaling if `scale_pct < 100`) and returns a free pooled `ID3D11Texture2D`.
+    /// When `changed == false` and a previous NV12 frame exists, reuses the last pooled NV12 texture directly
+    /// with zero GPU work once released by the encoder, or falls back to a VRAM `CopyResource` (skipping VideoProcessorBlt).
     /// Returns `nullptr` if all pooled textures are currently held by the hardware encoder (never overwrites in-use frames).
-    [[nodiscard]] wil::com_ptr<ID3D11Texture2D> render_nv12_frame() {
-        if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_) return nullptr;
+    [[nodiscard]] wil::com_ptr<ID3D11Texture2D> render_nv12_frame(bool changed = true) {
+        if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_ || nv12_pool_.empty()) return nullptr;
 
-        const Nv12Slot* slot = acquire_free_nv12_slot();
-        if (!slot) return nullptr;
+        if (!changed && last_nv12_idx_.has_value() && *last_nv12_idx_ < nv12_pool_.size()) {
+            const Nv12Slot& prev = nv12_pool_[*last_nv12_idx_];
+            if (prev.tex && current_ref_count(prev.tex.get()) <= prev.idle_refs) {
+                return prev.tex;
+            }
+            if (prev.tex && dev_.ctx) {
+                const wil::com_ptr<ID3D11Texture2D> prev_tex = prev.tex;
+                const auto dst_idx = acquire_free_nv12_slot();
+                if (!dst_idx) return nullptr;
+                const Nv12Slot& dst = nv12_pool_[*dst_idx];
+                dev_.ctx->CopyResource(dst.tex.get(), prev_tex.get());
+                dev_.ctx->Flush();
+                last_nv12_idx_ = *dst_idx;
+                return dst.tex;
+            }
+        }
+
+        const auto slot_idx = acquire_free_nv12_slot();
+        if (!slot_idx) return nullptr;
+        const Nv12Slot& slot = nv12_pool_[*slot_idx];
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = vp_nv12_in_view_.get();
 
-        if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), slot->out_view.get(), 0, 1, &stream))) {
+        if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), slot.out_view.get(), 0, 1, &stream))) {
             return nullptr;
         }
         // Kick off GPU work immediately so the async MF encoder thread sees the completed NV12 surface without delay.
         if (dev_.ctx) dev_.ctx->Flush();
-        return slot->tex;
+        last_nv12_idx_ = *slot_idx;
+        return slot.tex;
+    }
+
+    /// Initializes the single-target GPU BGRA -> NV12 + NV12 staging readback pipeline for SW / WMV MF encoding.
+    /// Cuts PCIe readback bandwidth, memcpy volume, and buffer pool RAM by 62.5% compared to 32bpp RGB32.
+    bool init_cpu_nv12_pipeline() {
+        if (staging_nv12_tex_ && cpu_nv12_tex_ && vp_cpu_nv12_out_view_ && vp_nv12_) return true;
+        if (out_w_ == 0u || out_h_ == 0u || (out_w_ & 1u) != 0u || (out_h_ & 1u) != 0u) return false;
+        if (!ensure_nv12_processor()) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = out_w_;
+        td.Height = out_h_;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(dev_.d3d->CreateTexture2D(&td, nullptr, &cpu_nv12_tex_)) || !cpu_nv12_tex_) {
+            release_cpu_nv12_pipeline();
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(video_dev_->CreateVideoProcessorOutputView(
+                cpu_nv12_tex_.get(), vp_nv12_enum_.get(), &ovd, &vp_cpu_nv12_out_view_)) || !vp_cpu_nv12_out_view_) {
+            release_cpu_nv12_pipeline();
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = out_w_;
+        sd.Height = out_h_;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_NV12;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(dev_.d3d->CreateTexture2D(&sd, nullptr, &staging_nv12_tex_)) || !staging_nv12_tex_) {
+            release_cpu_nv12_pipeline();
+            return false;
+        }
+        return true;
+    }
+
+    void release_cpu_nv12_pipeline() noexcept {
+        staging_nv12_tex_.reset();
+        vp_cpu_nv12_out_view_.reset();
+        cpu_nv12_tex_.reset();
+        if (nv12_pool_.empty()) {
+            vp_nv12_.reset();
+            vp_nv12_enum_.reset();
+            vp_nv12_in_view_.reset();
+        }
+    }
+
+    /// Runs GPU BGRA -> NV12 (plus scaling if `scaled_`) and copies tightly packed NV12
+    /// (Y plane followed immediately by interleaved UV plane, row stride `out_w_`) into `dst`.
+    bool readback_cpu_nv12_into(uint8_t* dst, size_t dst_size) noexcept {
+        const size_t needed = frame_bytes_nv12();
+        if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_ || !vp_cpu_nv12_out_view_ ||
+            !cpu_nv12_tex_ || !staging_nv12_tex_ || !dst || needed == 0u || dst_size < needed) {
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = vp_nv12_in_view_.get();
+        if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), vp_cpu_nv12_out_view_.get(), 0, 1, &stream))) {
+            return false;
+        }
+
+        dev_.ctx->CopyResource(staging_nv12_tex_.get(), cpu_nv12_tex_.get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(dev_.ctx->Map(staging_nv12_tex_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(staging_nv12_tex_.get(), 0); });
+
+        const auto row_bytes = static_cast<size_t>(out_w_);
+        if (mapped.RowPitch < row_bytes) return false;
+        const size_t total_rows = static_cast<size_t>(out_h_) + (static_cast<size_t>(out_h_) / 2u);
+        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+        if (mapped.RowPitch == row_bytes) {
+            std::memcpy(dst, src_base, total_rows * row_bytes);
+        } else {
+            for (size_t y = 0; y < total_rows; ++y) {
+                std::memcpy(dst + (y * row_bytes),
+                            src_base + (y * mapped.RowPitch),
+                            row_bytes);
+            }
+        }
+        return true;
     }
 
     /// Ensures CPU BGRA staging pipeline is ready (uses GPU VideoProcessor scaling when `scaled_`, with CPU fallback).
@@ -800,14 +942,7 @@ public:
         const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
         if (staging_uses_cpu_scale_) {
             wgc_detail::cpu_scale_bgra_bilinear(src_base, src_w_, src_h_, mapped.RowPitch,
-                                                dst, out_w_, out_h_);
-            if (dst_stride > row_bytes) {
-                for (UINT y = out_h_; y-- > 1u;) {
-                    std::memmove(dst + (static_cast<size_t>(y) * dst_stride),
-                                 dst + (static_cast<size_t>(y) * row_bytes),
-                                 row_bytes);
-                }
-            }
+                                                dst, out_w_, out_h_, dst_stride);
         } else if (mapped.RowPitch == row_bytes && dst_stride == row_bytes) {
             std::memcpy(dst, src_base, frame_bytes());
         } else {
@@ -822,12 +957,66 @@ public:
 
     /// Captures a one-shot downsampled `ui::Raster` thumbnail (`max(w, h) <= max_side`, opaque BGRA)
     /// from the current GPU frame without keeping a permanent staging buffer or full-resolution raster.
+    /// Scales down on the GPU first via `ID3D11VideoProcessor` when available (< 1 MiB staging readback).
     [[nodiscard]] std::optional<ui::Raster> copy_first_frame(uint32_t max_side = FIRST_FRAME_MAX_SIDE) {
         if (!dev_.d3d || !dev_.ctx || !src_tex_ || src_w_ == 0u || src_h_ == 0u || out_w_ == 0u || out_h_ == 0u) {
             return std::nullopt;
         }
 
-        // One-shot readback of `src_tex_` for HW NV12 mode (keeps zero steady-state staging RAM).
+        const auto [tw, th] = ui::fit_scaled_size(out_w_, out_h_, max_side);
+        if (tw == 0u || th == 0u) return std::nullopt;
+
+        if ((src_w_ != tw || src_h_ != th) && ensure_video_interfaces()) {
+            wil::com_ptr<ID3D11VideoProcessorEnumerator> vp_enum;
+            wil::com_ptr<ID3D11VideoProcessor> vp;
+            wil::com_ptr<ID3D11VideoProcessorInputView> in_view;
+            if (create_video_processor_sized(tw, th, DXGI_FORMAT_B8G8R8A8_UNORM, vp_enum, vp, in_view, false)) {
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = tw;
+                td.Height = th;
+                td.MipLevels = 1;
+                td.ArraySize = 1;
+                td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Usage = D3D11_USAGE_DEFAULT;
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                wil::com_ptr<ID3D11Texture2D> thumb_gpu;
+                wil::com_ptr<ID3D11VideoProcessorOutputView> out_view;
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+                ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                if (SUCCEEDED(dev_.d3d->CreateTexture2D(&td, nullptr, &thumb_gpu)) && thumb_gpu &&
+                    SUCCEEDED(video_dev_->CreateVideoProcessorOutputView(thumb_gpu.get(), vp_enum.get(), &ovd, &out_view)) &&
+                    out_view) {
+                    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                    stream.Enable = TRUE;
+                    stream.pInputSurface = in_view.get();
+                    if (SUCCEEDED(video_ctx_->VideoProcessorBlt(vp.get(), out_view.get(), 0, 1, &stream))) {
+                        D3D11_TEXTURE2D_DESC sd{};
+                        sd.Width = tw;
+                        sd.Height = th;
+                        sd.MipLevels = 1;
+                        sd.ArraySize = 1;
+                        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        sd.SampleDesc.Count = 1;
+                        sd.Usage = D3D11_USAGE_STAGING;
+                        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                        wil::com_ptr<ID3D11Texture2D> thumb_stg;
+                        if (SUCCEEDED(dev_.d3d->CreateTexture2D(&sd, nullptr, &thumb_stg)) && thumb_stg) {
+                            dev_.ctx->CopyResource(thumb_stg.get(), thumb_gpu.get());
+                            D3D11_MAPPED_SUBRESOURCE mapped{};
+                            if (SUCCEEDED(dev_.ctx->Map(thumb_stg.get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                                const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(thumb_stg.get(), 0); });
+                                return make_thumbnail_from_bgra(
+                                    static_cast<const uint8_t*>(mapped.pData), tw, th, mapped.RowPitch,
+                                    tw, th, max_side);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback when GPU VideoProcessor is unavailable (e.g., WARP) or source already fits within max_side.
         D3D11_TEXTURE2D_DESC sd{};
         sd.Width = src_w_;
         sd.Height = src_h_;
@@ -890,11 +1079,25 @@ private:
         return video_dev_ && video_ctx_;
     }
 
+    bool ensure_nv12_processor() noexcept {
+        if (vp_nv12_ && vp_nv12_enum_ && vp_nv12_in_view_) return true;
+        if (!ensure_video_interfaces()) return false;
+        return create_video_processor(DXGI_FORMAT_NV12, vp_nv12_enum_, vp_nv12_, vp_nv12_in_view_, true);
+    }
+
     bool create_video_processor(DXGI_FORMAT out_fmt,
                                 wil::com_ptr<ID3D11VideoProcessorEnumerator>& out_enum,
                                 wil::com_ptr<ID3D11VideoProcessor>& out_vp,
                                 wil::com_ptr<ID3D11VideoProcessorInputView>& out_in_view,
                                 bool is_yuv_output) noexcept {
+        return create_video_processor_sized(out_w_, out_h_, out_fmt, out_enum, out_vp, out_in_view, is_yuv_output);
+    }
+
+    bool create_video_processor_sized(UINT dst_w, UINT dst_h, DXGI_FORMAT out_fmt,
+                                      wil::com_ptr<ID3D11VideoProcessorEnumerator>& out_enum,
+                                      wil::com_ptr<ID3D11VideoProcessor>& out_vp,
+                                      wil::com_ptr<ID3D11VideoProcessorInputView>& out_in_view,
+                                      bool is_yuv_output) noexcept {
         out_enum.reset();
         out_vp.reset();
         out_in_view.reset();
@@ -903,8 +1106,8 @@ private:
         desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         desc.InputWidth = src_w_;
         desc.InputHeight = src_h_;
-        desc.OutputWidth = out_w_;
-        desc.OutputHeight = out_h_;
+        desc.OutputWidth = dst_w;
+        desc.OutputHeight = dst_h;
         desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
         if (FAILED(video_dev_->CreateVideoProcessorEnumerator(&desc, &out_enum)) || !out_enum) {
@@ -940,7 +1143,7 @@ private:
         video_ctx_->VideoProcessorSetStreamAutoProcessingMode(out_vp.get(), 0, FALSE);
 
         const RECT src_rect{.left = 0, .top = 0, .right = static_cast<LONG>(src_w_), .bottom = static_cast<LONG>(src_h_)};
-        const RECT dst_rect{.left = 0, .top = 0, .right = static_cast<LONG>(out_w_), .bottom = static_cast<LONG>(out_h_)};
+        const RECT dst_rect{.left = 0, .top = 0, .right = static_cast<LONG>(dst_w), .bottom = static_cast<LONG>(dst_h)};
         video_ctx_->VideoProcessorSetStreamSourceRect(out_vp.get(), 0, TRUE, &src_rect);
         video_ctx_->VideoProcessorSetStreamDestRect(out_vp.get(), 0, TRUE, &dst_rect);
         video_ctx_->VideoProcessorSetOutputTargetRect(out_vp.get(), TRUE, &dst_rect);
@@ -990,21 +1193,21 @@ private:
         return true;
     }
 
-    Nv12Slot* acquire_free_nv12_slot() {
+    std::optional<size_t> acquire_free_nv12_slot() {
         const size_t n = nv12_pool_.size();
         for (size_t attempt = 0; attempt < n; ++attempt) {
             const size_t idx = (nv12_cursor_ + attempt) % n;
-            Nv12Slot& s = nv12_pool_[idx];
+            const Nv12Slot& s = nv12_pool_[idx];
             if (current_ref_count(s.tex.get()) <= s.idle_refs) {
                 nv12_cursor_ = (idx + 1u) % n;
-                return &s;
+                return idx;
             }
         }
         if (nv12_pool_.size() < 24u && add_nv12_pool_slot()) {
             nv12_cursor_ = 0;
-            return &nv12_pool_.back();
+            return nv12_pool_.size() - 1u;
         }
-        return nullptr;
+        return std::nullopt;
     }
 
     RECT region_{};
@@ -1027,6 +1230,11 @@ private:
     wil::com_ptr<ID3D11VideoProcessorInputView> vp_nv12_in_view_;
     std::vector<Nv12Slot> nv12_pool_;
     size_t nv12_cursor_ = 0;
+    std::optional<size_t> last_nv12_idx_;
+
+    wil::com_ptr<ID3D11Texture2D> cpu_nv12_tex_;
+    wil::com_ptr<ID3D11VideoProcessorOutputView> vp_cpu_nv12_out_view_;
+    wil::com_ptr<ID3D11Texture2D> staging_nv12_tex_;
 
     wil::com_ptr<ID3D11VideoProcessorEnumerator> vp_bgra_enum_;
     wil::com_ptr<ID3D11VideoProcessor> vp_bgra_;

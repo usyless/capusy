@@ -171,9 +171,39 @@ public:
         return (buf_.size() - read_idx_) / 2u;
     }
 
+    void reserve_extra(size_t extra_frames) {
+        const size_t needed = buf_.size() + (extra_frames * 2u);
+        if (needed > buf_.capacity()) buf_.reserve(needed);
+    }
+
     void push_frame(float l, float r) {
         buf_.push_back(l);
         buf_.push_back(r);
+    }
+
+    /// Bulk-appends decoded stereo frames in a single resize + memcpy.
+    void push_frames(std::span<const StereoFrame> frames) {
+        if (frames.empty()) return;
+        static_assert(sizeof(StereoFrame) == 2u * sizeof(float));
+        const size_t n_floats = frames.size() * 2u;
+        const size_t old_size = buf_.size();
+        buf_.resize(old_size + n_floats);
+        std::memcpy(buf_.data() + old_size, frames.data(), n_floats * sizeof(float));
+    }
+
+    /// Bulk-appends `frames` interleaved stereo float32 frames directly from raw bytes,
+    /// sanitizing non-finite values without intermediate scratch buffers or per-frame push_back calls.
+    void push_interleaved_stereo_f32(const uint8_t* src_bytes, size_t frames) {
+        if (!src_bytes || frames == 0) return;
+        const size_t n_floats = frames * 2u;
+        const size_t old_size = buf_.size();
+        buf_.resize(old_size + n_floats);
+        float* dst = buf_.data() + old_size;
+        for (size_t i = 0; i < n_floats; ++i) {
+            float v = 0.0f;
+            std::memcpy(&v, src_bytes + (i * sizeof(float)), sizeof(float));
+            dst[i] = std::isfinite(v) ? v : 0.0f;
+        }
     }
 
     void push_silence(size_t frames) {
@@ -210,7 +240,7 @@ private:
         } else if (read_idx_ >= 16384u && read_idx_ * 2u >= buf_.size()) {
             const size_t rem = buf_.size() - read_idx_;
             std::memmove(buf_.data(), buf_.data() + read_idx_, rem * sizeof(float));
-            while (buf_.size() > rem) buf_.pop_back();
+            buf_.erase(buf_.begin() + static_cast<ptrdiff_t>(rem), buf_.end());
             read_idx_ = 0;
         }
     }
@@ -232,15 +262,19 @@ public:
         prev_ = {};
     }
 
+    [[nodiscard]] bool is_passthrough() const noexcept { return src_rate_ == dst_rate_; }
+
     void push_stereo(std::span<const StereoFrame> in, StereoFloatFifo& out) {
         if (in.empty()) return;
         if (src_rate_ == dst_rate_) {
-            for (const StereoFrame& f : in) out.push_frame(f.l, f.r);
+            out.push_frames(in);
             return;
         }
 
         // Virtual timeline over [prev_ (index -1), in[0] (index 0), ..., in[n-1] (index n-1)]
         const size_t n = in.size();
+        const auto est_out = static_cast<size_t>(std::ceil((static_cast<double>(n) / step_) + 2.0));
+        out.reserve_extra(est_out);
         if (!has_prev_) {
             prev_ = in[0];
             has_prev_ = true;
@@ -550,6 +584,9 @@ public:
                 received = true;
                 if ((flags & static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_SILENT)) != 0u || data == nullptr) {
                     resampler_.push_silence(frames, out_fifo);
+                } else if (fmt_ == AudioSampleFormat::Float32 && channels_ == 2u &&
+                           block_align_ == 8u && resampler_.is_passthrough()) {
+                    out_fifo.push_interleaved_stereo_f32(data, frames);
                 } else {
                     scratch_.resize(frames);
                     for (UINT32 i = 0; i < frames; ++i) {

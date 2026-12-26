@@ -384,9 +384,16 @@ private:
         (void)set_u32(CODECAPI_AVEncCommonQuality, final_quality);
     }
 
+    enum class VideoInputMode : uint8_t {
+        DxgiNv12,
+        CpuNv12,
+        CpuRgb32,
+    };
+
     static bool configure_video_stream(IMFSinkWriter* writer, uint32_t w, uint32_t h, uint32_t fps,
-                                       const RecordingConfig& cfg, VideoCodec effective_codec, bool use_nv12_dxgi,
+                                       const RecordingConfig& cfg, VideoCodec effective_codec, VideoInputMode input_mode,
                                        DWORD& out_stream_idx, std::string& err) {
+        const bool use_nv12 = (input_mode != VideoInputMode::CpuRgb32);
         const uint32_t eff_quality = compute_effective_mf_quality(cfg.quality, w, h);
         const uint32_t target_qp = compute_target_encode_qp(cfg.quality, w, h);
         const uint32_t target_bitrate = (cfg.rate_control == RateControlMode::Quality)
@@ -411,7 +418,7 @@ private:
         }
         out_type->SetUINT32(MF_MT_AVG_BITRATE, target_bitrate);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        if (use_nv12_dxgi) {
+        if (use_nv12 && cfg.format == RecordFormat::Mp4) {
             out_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
             out_type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
             out_type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
@@ -434,14 +441,14 @@ private:
             return false;
         }
 
-        // Input stream: GPU NV12 surface (zero-copy HW path) or top-down 32bpp RGB32 (SW / WMV fallback).
+        // Input stream: GPU NV12 surface (zero-copy HW path), GPU-converted CPU NV12 (SW / WMV), or RGB32 fallback.
         wil::com_ptr<IMFMediaType> in_type;
         if (FAILED(MFCreateMediaType(&in_type)) || !in_type) {
             err = "MFCreateMediaType (video input) failed";
             return false;
         }
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        if (use_nv12_dxgi) {
+        if (use_nv12) {
             in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
             in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, w);
             in_type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
@@ -473,7 +480,13 @@ private:
         if (FAILED(writer->SetInputMediaType(out_stream_idx, in_type.get(), enc_params.get()))) {
             // Some hardware or WMV MFTs reject CodecAPI attributes during SetInputMediaType; retry cleanly and apply best-effort.
             if (FAILED(writer->SetInputMediaType(out_stream_idx, in_type.get(), nullptr))) {
-                err = use_nv12_dxgi ? "Failed to configure NV12 DXGI input media type" : "Failed to configure RGB32 input media type";
+                if (input_mode == VideoInputMode::DxgiNv12) {
+                    err = "Failed to configure NV12 DXGI input media type";
+                } else if (input_mode == VideoInputMode::CpuNv12) {
+                    err = "Failed to configure NV12 input media type";
+                } else {
+                    err = "Failed to configure RGB32 input media type";
+                }
                 return false;
             }
             apply_codec_api_best_effort(writer, out_stream_idx, cfg, fps, target_bitrate, eff_quality);
@@ -598,14 +611,70 @@ private:
                                           cfg.audio_channels, out_stream_idx, actual_sample_rate, actual_channels);
     }
 
+    struct AudioSampleSlot {
+        wil::com_ptr<IMFSample> sample;
+        wil::com_ptr<IMFMediaBuffer> buf;
+        ULONG idle_sample_refs = 1;
+        ULONG idle_buf_refs = 2;
+    };
+
+    struct AudioSamplePool {
+        static constexpr size_t MAX_SLOTS = 8u;
+        DWORD chunk_bytes = 0;
+        std::vector<AudioSampleSlot> slots;
+
+        static ULONG ref_count(IUnknown* p) noexcept {
+            if (!p) return 0;
+            p->AddRef();
+            return p->Release();
+        }
+
+        bool acquire(DWORD bytes, wil::com_ptr<IMFSample>& out_sample, wil::com_ptr<IMFMediaBuffer>& out_buf) {
+            if (chunk_bytes != bytes) {
+                slots.clear();
+                chunk_bytes = bytes;
+            }
+            for (const AudioSampleSlot& s : slots) {
+                if (s.sample && s.buf &&
+                    ref_count(s.sample.get()) <= s.idle_sample_refs &&
+                    ref_count(s.buf.get()) <= s.idle_buf_refs) {
+                    (void)s.sample->DeleteAllItems();
+                    out_sample = s.sample;
+                    out_buf = s.buf;
+                    return true;
+                }
+            }
+            wil::com_ptr<IMFMediaBuffer> fresh_buf;
+            wil::com_ptr<IMFSample> fresh_sample;
+            if (FAILED(MFCreateMemoryBuffer(bytes, &fresh_buf)) || !fresh_buf ||
+                FAILED(MFCreateSample(&fresh_sample)) || !fresh_sample ||
+                FAILED(fresh_sample->AddBuffer(fresh_buf.get()))) {
+                return false;
+            }
+            if (slots.size() < MAX_SLOTS) {
+                AudioSampleSlot slot;
+                slot.sample = std::move(fresh_sample);
+                slot.buf = std::move(fresh_buf);
+                slot.idle_sample_refs = ref_count(slot.sample.get());
+                slot.idle_buf_refs = ref_count(slot.buf.get());
+                out_sample = slot.sample;
+                out_buf = slot.buf;
+                slots.push_back(std::move(slot));
+            } else {
+                out_sample = std::move(fresh_sample);
+                out_buf = std::move(fresh_buf);
+            }
+            return true;
+        }
+    };
+
     static bool write_audio_chunk(IMFSinkWriter* writer, std::mutex& writer_mx, DWORD audio_stream_idx,
-                                  const int16_t* pcm16, uint32_t frames, uint32_t sample_rate, uint32_t channels,
-                                  uint64_t sample_offset_frames) {
+                                  AudioSamplePool& pool, const int16_t* pcm16, uint32_t frames,
+                                  uint32_t sample_rate, uint32_t channels, uint64_t sample_offset_frames) {
         const auto bytes = static_cast<DWORD>(static_cast<size_t>(frames) * static_cast<size_t>(channels) * sizeof(int16_t));
         wil::com_ptr<IMFMediaBuffer> buf;
         wil::com_ptr<IMFSample> sample;
-        if (FAILED(MFCreateMemoryBuffer(bytes, &buf)) || !buf ||
-            FAILED(MFCreateSample(&sample)) || !sample) {
+        if (!pool.acquire(bytes, sample, buf)) {
             return false;
         }
         BYTE* dst = nullptr;
@@ -613,7 +682,6 @@ private:
         std::memcpy(dst, pcm16, bytes);
         buf->Unlock();
         buf->SetCurrentLength(bytes);
-        sample->AddBuffer(buf.get());
 
         const auto ts_100ns = static_cast<LONGLONG>((sample_offset_frames * 10'000'000ull) / sample_rate);
         const auto dur_100ns = static_cast<LONGLONG>((static_cast<uint64_t>(frames) * 10'000'000ull) / sample_rate);
@@ -664,6 +732,7 @@ private:
                 surface.init_nv12_pipeline()) {
                 dxgi_nv12_ready = true;
             } else {
+                surface.release_nv12_pipeline();
                 dxgi_mgr.reset();
             }
         }
@@ -680,11 +749,21 @@ private:
         DWORD audio_stream_idx = 0;
         uint32_t actual_audio_sr = cfg.audio_sample_rate;
         uint32_t actual_audio_ch = cfg.audio_channels;
-        bool using_dxgi_nv12 = false;
+        VideoInputMode video_input_mode = VideoInputMode::CpuRgb32;
 
-        auto try_init_writer = [&](VideoCodec eff_codec, bool use_hw, bool use_dxgi_nv12, bool with_audio) -> bool {
+        bool cpu_nv12_tried = false;
+        bool cpu_nv12_ready = false;
+        const auto ensure_cpu_nv12 = [&] -> bool {
+            if (!cpu_nv12_tried) {
+                cpu_nv12_tried = true;
+                cpu_nv12_ready = surface.init_cpu_nv12_pipeline();
+            }
+            return cpu_nv12_ready;
+        };
+
+        auto try_init_writer = [&](VideoCodec eff_codec, bool use_hw, VideoInputMode mode, bool with_audio) -> bool {
             writer.reset();
-            using_dxgi_nv12 = false;
+            video_input_mode = VideoInputMode::CpuRgb32;
             wil::com_ptr<IMFAttributes> attrs;
             if (FAILED(MFCreateAttributes(&attrs, 4)) || !attrs) {
                 res.error = "MFCreateAttributes failed";
@@ -692,7 +771,7 @@ private:
             }
             attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, use_hw ? TRUE : FALSE);
             attrs->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-            if (use_dxgi_nv12 && dxgi_mgr) {
+            if (mode == VideoInputMode::DxgiNv12 && dxgi_mgr) {
                 attrs->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, dxgi_mgr.get());
             }
             if (cfg.format == RecordFormat::Wmv) {
@@ -708,7 +787,7 @@ private:
                     : "Failed to create Media Foundation MP4 sink writer";
                 return false;
             }
-            if (!configure_video_stream(writer.get(), w, h, fps, cfg, eff_codec, use_dxgi_nv12, video_stream_idx, res.error)) {
+            if (!configure_video_stream(writer.get(), w, h, fps, cfg, eff_codec, mode, video_stream_idx, res.error)) {
                 writer.reset();
                 fs::remove(output_path, ec);
                 return false;
@@ -718,14 +797,18 @@ private:
                 fs::remove(output_path, ec);
                 return false;
             }
-            using_dxgi_nv12 = use_dxgi_nv12;
+            video_input_mode = mode;
             return true;
         };
 
         const auto try_codec_modes = [&](VideoCodec codec, bool with_audio) -> bool {
-            if (dxgi_nv12_ready && try_init_writer(codec, true, true, with_audio)) return true;
-            if (try_init_writer(codec, cfg.hw_accel, false, with_audio)) return true;
-            if (cfg.hw_accel && try_init_writer(codec, false, false, with_audio)) return true;
+            if (dxgi_nv12_ready && try_init_writer(codec, true, VideoInputMode::DxgiNv12, with_audio)) return true;
+            if (cfg.hw_accel) {
+                if (ensure_cpu_nv12() && try_init_writer(codec, true, VideoInputMode::CpuNv12, with_audio)) return true;
+                if (try_init_writer(codec, true, VideoInputMode::CpuRgb32, with_audio)) return true;
+            }
+            if (ensure_cpu_nv12() && try_init_writer(codec, false, VideoInputMode::CpuNv12, with_audio)) return true;
+            if (try_init_writer(codec, false, VideoInputMode::CpuRgb32, with_audio)) return true;
             return false;
         };
 
@@ -756,7 +839,17 @@ private:
             if (!init_with_fallbacks(false)) return res;
         }
 
-        if (!using_dxgi_nv12 && !surface.init_cpu_pipeline(res.error)) {
+        const bool using_dxgi_nv12 = (video_input_mode == VideoInputMode::DxgiNv12);
+        const bool using_cpu_nv12 = (video_input_mode == VideoInputMode::CpuNv12);
+        if (!using_dxgi_nv12) {
+            // Free the 6-texture DXGI NV12 GPU pool immediately when falling back to CPU recording.
+            surface.release_nv12_pipeline();
+            dxgi_mgr.reset();
+        }
+        if (!using_cpu_nv12) {
+            surface.release_cpu_nv12_pipeline();
+        }
+        if (video_input_mode == VideoInputMode::CpuRgb32 && !surface.init_cpu_pipeline(res.error)) {
             writer.reset();
             fs::remove(output_path, ec);
             return res;
@@ -799,6 +892,7 @@ private:
                 std::vector<float> mix_a(static_cast<size_t>(chunk_frames) * 2u, 0.0f);
                 std::vector<float> mix_b(static_cast<size_t>(chunk_frames) * 2u, 0.0f);
                 std::vector<int16_t> pcm16(static_cast<size_t>(chunk_frames) * actual_audio_ch, 0);
+                AudioSamplePool audio_sample_pool;
 
                 const uint64_t jitter_cushion = (static_cast<uint64_t>(actual_audio_sr) * 30ull) / 1000ull;  // 30 ms
                 const uint64_t max_lag_pad = (static_cast<uint64_t>(actual_audio_sr) * 80ull) / 1000ull;     // 80 ms
@@ -831,8 +925,9 @@ private:
                     } else {
                         mix_stereo_to_pcm16(sa, sb, pcm16);
                     }
-                    (void)write_audio_chunk(writer.get(), writer_mx, audio_stream_idx, pcm16.data(),
-                                            chunk_frames, actual_audio_sr, actual_audio_ch, audio_frames_written);
+                    (void)write_audio_chunk(writer.get(), writer_mx, audio_stream_idx, audio_sample_pool,
+                                            pcm16.data(), chunk_frames, actual_audio_sr, actual_audio_ch,
+                                            audio_frames_written);
                     audio_frames_written += chunk_frames;
                 };
 
@@ -922,12 +1017,14 @@ private:
             }
         });
 
-        const DWORD frame_bytes = surface.frame_bytes();
+        const DWORD frame_bytes = using_cpu_nv12 ? surface.frame_bytes_nv12() : surface.frame_bytes();
         // Reusable pool of MF memory buffers for SW/WMV recording: copies directly from the mapped D3D11
         // staging texture into a locked buffer, eliminating intermediate scratch copies and per-frame allocations.
-        // Reuse checks COM refcount == 1 so buffers still held by the queue or encoder MFT are never overwritten.
-        constexpr size_t MAX_CPU_BUFFER_POOL = 10u;
+        // Reuse checks COM refcount == 1 so buffers still held by `last_cpu_buf`, the queue, or the encoder MFT
+        // are never overwritten.
+        constexpr size_t MAX_CPU_BUFFER_POOL = 12u;
         std::vector<wil::com_ptr<IMFMediaBuffer>> cpu_buf_pool;
+        wil::com_ptr<IMFMediaBuffer> last_cpu_buf;
         if (!using_dxgi_nv12) {
             cpu_buf_pool.reserve(MAX_CPU_BUFFER_POOL);
         }
@@ -951,6 +1048,7 @@ private:
 
         uint64_t next_slot = 0;
         LONGLONG last_ts_100ns = -1;
+        bool surface_dirty = true;
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             const auto now = std::chrono::steady_clock::now();
@@ -960,7 +1058,9 @@ private:
             const LONGLONG frame_dur_100ns = std::max<LONGLONG>(1ll, frame_index_to_100ns(slot + 1ull, fps) - ts_100ns);
 
             // Always drain WGC frames even if the encoder queue is full so DWM never stalls.
-            surface.update_from_monitors();
+            if (surface.update_from_monitors()) {
+                surface_dirty = true;
+            }
 
             bool queue_full = false;
             {
@@ -975,11 +1075,11 @@ private:
                     if (!res.first_frame) {
                         res.first_frame = surface.copy_first_frame();
                     }
-                    if (const auto nv12_tex = surface.render_nv12_frame()) {
+                    if (const auto nv12_tex = surface.render_nv12_frame(surface_dirty)) {
                         wil::com_ptr<IMFMediaBuffer> buf;
                         if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_tex.get(), 0, FALSE, &buf)) && buf &&
                             SUCCEEDED(MFCreateSample(&sample)) && sample) {
-                            DWORD contig_len = (w * h * 3u) / 2u;
+                            DWORD contig_len = surface.frame_bytes_nv12();
                             if (const auto buf2d = buf.try_query<IMF2DBuffer>()) {
                                 (void)buf2d->GetContiguousLength(&contig_len);
                             }
@@ -987,7 +1087,16 @@ private:
                             sample->AddBuffer(buf.get());
                             sample->SetSampleTime(ts_100ns);
                             sample->SetSampleDuration(frame_dur_100ns);
+                            surface_dirty = false;
                         }
+                    }
+                } else if (!surface_dirty && last_cpu_buf) {
+                    // Static frame: re-wrap the immutable IMFMediaBuffer with the new timestamp,
+                    // skipping GPU conversion, staging readback, Map() stalls, and memcpy.
+                    if (SUCCEEDED(MFCreateSample(&sample)) && sample) {
+                        sample->AddBuffer(last_cpu_buf.get());
+                        sample->SetSampleTime(ts_100ns);
+                        sample->SetSampleDuration(frame_dur_100ns);
                     }
                 } else if (auto pooled_buf = acquire_cpu_buf()) {
                     BYTE* dst_ptr = nullptr;
@@ -997,9 +1106,16 @@ private:
                         {
                             const auto unlock_guard = wil::scope_exit([&] { pooled_buf->Unlock(); });
                             if (dst_ptr && max_len >= frame_bytes) {
-                                read_ok = surface.readback_cpu_bgra_into(dst_ptr, w * 4u);
-                                if (read_ok && !res.first_frame) {
-                                    res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(dst_ptr, w, h, w * 4u);
+                                if (using_cpu_nv12) {
+                                    if (!res.first_frame) {
+                                        res.first_frame = surface.copy_first_frame();
+                                    }
+                                    read_ok = surface.readback_cpu_nv12_into(dst_ptr, frame_bytes);
+                                } else {
+                                    read_ok = surface.readback_cpu_bgra_into(dst_ptr, w * 4u);
+                                    if (read_ok && !res.first_frame) {
+                                        res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(dst_ptr, w, h, w * 4u);
+                                    }
                                 }
                             }
                         }
@@ -1009,6 +1125,8 @@ private:
                             sample->AddBuffer(pooled_buf.get());
                             sample->SetSampleTime(ts_100ns);
                             sample->SetSampleDuration(frame_dur_100ns);
+                            last_cpu_buf = pooled_buf;
+                            surface_dirty = false;
                         }
                     }
                 }
@@ -1036,6 +1154,7 @@ private:
         if (video_writer_thread.joinable()) video_writer_thread.join();
         if (audio_thread.joinable()) audio_thread.join();
         video_q.clear();
+        last_cpu_buf.reset();
         desktop_cap.close();
         mic_cap.close();
 
@@ -1171,50 +1290,9 @@ private:
 
         HighResFramePacer pacer;
         uint64_t next_slot = 0;
-        auto prev_capture_time = t0;
         uint64_t frames_written = 0;
 
-        while (!stop_requested_.load(std::memory_order_acquire)) {
-            const auto cap_time = std::chrono::steady_clock::now();
-            const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(cap_time - t0).count();
-            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
-            surface.update_from_monitors();
-
-            bool read_ok = false;
-            {
-                wil::com_ptr<IWICBitmapLock> lock;
-                if (SUCCEEDED(src_bmp->Lock(&lock_rc, WICBitmapLockWrite, &lock)) && lock) {
-                    UINT dst_stride = 0;
-                    UINT dst_buf_size = 0;
-                    BYTE* dst_ptr = nullptr;
-                    if (SUCCEEDED(lock->GetStride(&dst_stride)) &&
-                        SUCCEEDED(lock->GetDataPointer(&dst_buf_size, &dst_ptr)) &&
-                        dst_ptr &&
-                        dst_stride >= row_bytes &&
-                        static_cast<uint64_t>(dst_buf_size) >=
-                            (static_cast<uint64_t>(h - 1u) * dst_stride) + row_bytes) {
-                        read_ok = surface.readback_cpu_bgra_into(dst_ptr, dst_stride);
-                        if (read_ok && !res.first_frame) {
-                            res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(dst_ptr, w, h, dst_stride);
-                        }
-                    }
-                }
-            }
-            if (!read_ok) {
-                next_slot = slot + 1ull;
-                pacer.wait_until(t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)}, stop_requested_);
-                continue;
-            }
-
-            uint16_t delay_cs = nominal_delay_cs;
-            if (frames_written > 0) {
-                const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(cap_time - prev_capture_time).count();
-                if (dt_ms > 0) {
-                    delay_cs = static_cast<uint16_t>(std::clamp<int64_t>((dt_ms + 5) / 10, 2, 500));
-                }
-            }
-            prev_capture_time = cap_time;
-
+        const auto commit_buffered_gif_frame = [&](uint16_t delay_cs) -> bool {
             wil::com_ptr<IWICPalette> palette;
             wil::com_ptr<IWICFormatConverter> conv;
             wil::com_ptr<IWICBitmapFrameEncode> frame;
@@ -1245,6 +1323,82 @@ private:
 
                 if (SUCCEEDED(frame->WriteSource(conv.get(), nullptr)) && SUCCEEDED(frame->Commit())) {
                     ++frames_written;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const auto flush_pending_duration = [&](uint32_t total_cs) {
+            uint32_t rem_cs = std::max<uint32_t>(total_cs, GIF_MIN_FRAME_DELAY_CS);
+            while (rem_cs > GIF_MAX_FRAME_DELAY_CS) {
+                (void)commit_buffered_gif_frame(GIF_MAX_FRAME_DELAY_CS);
+                rem_cs -= GIF_MAX_FRAME_DELAY_CS;
+            }
+            (void)commit_buffered_gif_frame(static_cast<uint16_t>(
+                std::clamp<uint32_t>(rem_cs, GIF_MIN_FRAME_DELAY_CS, GIF_MAX_FRAME_DELAY_CS)));
+        };
+
+        const auto readback_into_src_bmp = [&] -> bool {
+            wil::com_ptr<IWICBitmapLock> lock;
+            if (SUCCEEDED(src_bmp->Lock(&lock_rc, WICBitmapLockWrite, &lock)) && lock) {
+                UINT dst_stride = 0;
+                UINT dst_buf_size = 0;
+                BYTE* dst_ptr = nullptr;
+                if (SUCCEEDED(lock->GetStride(&dst_stride)) &&
+                    SUCCEEDED(lock->GetDataPointer(&dst_buf_size, &dst_ptr)) &&
+                    dst_ptr &&
+                    dst_stride >= row_bytes &&
+                    static_cast<uint64_t>(dst_buf_size) >=
+                        (static_cast<uint64_t>(h - 1u) * dst_stride) + row_bytes) {
+                    const bool ok = surface.readback_cpu_bgra_into(dst_ptr, dst_stride);
+                    if (ok && !res.first_frame) {
+                        res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(dst_ptr, w, h, dst_stride);
+                    }
+                    return ok;
+                }
+            }
+            return false;
+        };
+
+        bool has_pending = false;
+        bool surface_dirty = true;
+        auto pending_start = t0;
+
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            const auto cap_time = std::chrono::steady_clock::now();
+            const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(cap_time - t0).count();
+            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
+            if (surface.update_from_monitors()) {
+                surface_dirty = true;
+            }
+
+            if (!has_pending) {
+                if (readback_into_src_bmp()) {
+                    has_pending = true;
+                    surface_dirty = false;
+                    pending_start = cap_time;
+                }
+            } else if (!surface_dirty) {
+                // Coalesce consecutive unchanged frames by extending the buffered frame's delay
+                // (up to 500 cs = 5 s per frame) without GPU readback, quantization, or dithering.
+                const int64_t held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(cap_time - pending_start).count();
+                if (gif_elapsed_delay_cs(held_ms) >= GIF_MAX_FRAME_DELAY_CS) {
+                    (void)commit_buffered_gif_frame(GIF_MAX_FRAME_DELAY_CS);
+                    pending_start += std::chrono::milliseconds{static_cast<int64_t>(GIF_MAX_FRAME_DELAY_CS) * 10ll};
+                }
+            } else {
+                const int64_t held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(cap_time - pending_start).count();
+                const uint32_t held_cs = (held_ms > 0)
+                    ? gif_elapsed_delay_cs(held_ms)
+                    : static_cast<uint32_t>(nominal_delay_cs);
+                flush_pending_duration(held_cs);
+
+                if (readback_into_src_bmp()) {
+                    surface_dirty = false;
+                    pending_start = cap_time;
+                } else {
+                    has_pending = false;
                 }
             }
 
@@ -1254,6 +1408,12 @@ private:
 
         const auto end_time = std::chrono::steady_clock::now();
         res.duration_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(end_time - t0).count());
+
+        if (has_pending && !cancel_requested_.load(std::memory_order_acquire)) {
+            const int64_t held_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - pending_start).count();
+            const uint32_t held_cs = std::max<uint32_t>(gif_elapsed_delay_cs(held_ms), nominal_delay_cs);
+            flush_pending_duration(held_cs);
+        }
 
         surface.shutdown();
 

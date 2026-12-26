@@ -268,11 +268,20 @@ inline constexpr uint32_t RECORD_KEYFRAME_MAX_S = 10u;
     return {w, h};
 }
 
+inline constexpr uint16_t GIF_MIN_FRAME_DELAY_CS = 2u;
+inline constexpr uint16_t GIF_MAX_FRAME_DELAY_CS = 500u;
+
 /// Computes GIF frame delay in centiseconds (1/100 s) for a nominal frame rate.
 [[nodiscard]] inline uint16_t gif_frame_delay_cs(uint32_t fps) noexcept {
     const uint32_t clamped = effective_record_fps(fps, RecordFormat::Gif);
     const auto cs = static_cast<uint32_t>(std::lround(100.0 / static_cast<double>(clamped)));
     return static_cast<uint16_t>(std::clamp(cs, 2u, 100u));
+}
+
+/// Converts an elapsed display duration in milliseconds to rounded GIF centiseconds (1/100 s).
+[[nodiscard]] constexpr uint32_t gif_elapsed_delay_cs(int64_t elapsed_ms) noexcept {
+    if (elapsed_ms <= 0) return 0u;
+    return static_cast<uint32_t>((elapsed_ms + 5ll) / 10ll);
 }
 
 /// Exact rational Media Foundation timestamp (in 100ns units) for frame index `frame_idx` at `fps`.

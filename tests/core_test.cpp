@@ -481,6 +481,7 @@ static void test_audio_capture_helpers() {
     // Resampler pass-through at 48 kHz
     StereoResampler r48;
     r48.reset(48000, 48000);
+    CHECK(r48.is_passthrough());
     StereoFloatFifo fifo48{256};
     const std::array<StereoFrame, 4> in4 = {{{0.1f, -0.1f}, {0.2f, -0.2f}, {0.3f, -0.3f}, {0.4f, -0.4f}}};
     r48.push_stereo(in4, fifo48);
@@ -490,9 +491,37 @@ static void test_audio_capture_helpers() {
     CHECK(std::abs(out4[0] - 0.1f) < 0.0001f && std::abs(out4[7] + 0.4f) < 0.0001f);
     CHECK(fifo48.frames_available() == 0);
 
+    // Direct interleaved float32 bulk push + non-finite sanitization
+    const std::array<float, 6> raw_f32 = {
+        0.25f, -0.5f,
+        std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(),
+        -0.75f, 0.5f,
+    };
+    fifo48.push_interleaved_stereo_f32(reinterpret_cast<const uint8_t*>(raw_f32.data()), 3);
+    CHECK(fifo48.frames_available() == 3);
+    std::array<float, 6> out6{};
+    CHECK(fifo48.pop_frames(out6.data(), 3) == 3);
+    CHECK(std::abs(out6[0] - 0.25f) < 0.0001f && std::abs(out6[1] + 0.5f) < 0.0001f);
+    CHECK(out6[2] == 0.0f && out6[3] == 0.0f);
+    CHECK(std::abs(out6[4] + 0.75f) < 0.0001f && std::abs(out6[5] - 0.5f) < 0.0001f);
+
+    // FIFO maybe_compact shrinks cleanly via resize(rem) past 16384-float threshold
+    StereoFloatFifo fifo_compact{12000};
+    for (int i = 0; i < 10000; ++i) {
+        fifo_compact.push_frame(static_cast<float>(i), -static_cast<float>(i));
+    }
+    std::vector<float> popped(9000u * 2u, 0.0f);
+    CHECK(fifo_compact.pop_frames(popped.data(), 9000) == 9000);
+    CHECK(fifo_compact.frames_available() == 1000);
+    std::array<float, 4> tail2{};
+    CHECK(fifo_compact.pop_frames(tail2.data(), 2) == 2);
+    CHECK(std::abs(tail2[0] - 9000.0f) < 0.001f && std::abs(tail2[1] + 9000.0f) < 0.001f);
+    CHECK(std::abs(tail2[2] - 9001.0f) < 0.001f && std::abs(tail2[3] + 9001.0f) < 0.001f);
+
     // Resampler 44.1 kHz -> 48 kHz preserves duration within 1 frame
     StereoResampler r44;
     r44.reset(44100, 48000);
+    CHECK(!r44.is_passthrough());
     StereoFloatFifo fifo44{2048};
     std::vector<StereoFrame> chunk44(441, {.l = 0.5f, .r = -0.5f}); // 10 ms at 44.1 kHz
     for (int i = 0; i < 10; ++i) r44.push_stereo(chunk44, fifo44);   // 100 ms total -> ~4800 frames at 48 kHz
@@ -623,6 +652,11 @@ static void test_recording_logic() {
     CHECK(gif_frame_delay_cs(10) == 10u);
     CHECK(gif_frame_delay_cs(20) == 5u);
     CHECK(gif_frame_delay_cs(30) == 3u);
+    CHECK(gif_elapsed_delay_cs(-10) == 0u);
+    CHECK(gif_elapsed_delay_cs(0) == 0u);
+    CHECK(gif_elapsed_delay_cs(33) == 3u);
+    CHECK(gif_elapsed_delay_cs(35) == 4u);
+    CHECK(gif_elapsed_delay_cs(5000) == GIF_MAX_FRAME_DELAY_CS);
 
     // Exact rational frame timestamps and drift-free slot resolution
     CHECK(frame_index_to_100ns(0, 60) == 0);
