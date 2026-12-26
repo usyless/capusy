@@ -55,13 +55,18 @@ public:
     [[nodiscard]] HWND hwnd() const noexcept { return hwnd_; }
 
     void show_capture(const std::wstring& path, const Raster* raster, uint32_t cap_w, uint32_t cap_h,
-                      bool is_video, bool copied, std::wstring_view video_badge = L"MP4", int64_t entry_id = 0) {
+                      bool is_video, bool copied, std::wstring_view video_badge = L"MP4", int64_t entry_id = 0,
+                      bool saving = false, uint64_t job_id = 0) {
         if (!hwnd_ || !sh_.settings.show_corner_toast) return;
         if (!sh_.gfx.ensure_device(hwnd_)) return;
 
         color_mode_ = false;
         path_ = path;
         entry_id_ = entry_id;
+        capture_job_id_ = job_id;
+        saving_ = saving;
+        save_failed_ = false;
+        saving_phase_ = 0.0f;
         is_video_ = is_video;
         video_badge_.assign(video_badge.empty() ? L"MP4" : video_badge);
         copied_ = copied;
@@ -170,6 +175,9 @@ public:
         color_rgb_.assign(rgb_str);
         path_.clear();
         entry_id_ = 0;
+        capture_job_id_ = 0;
+        saving_ = false;
+        save_failed_ = false;
         is_video_ = false;
         copied_ = copied;
         thumb_bmp_.reset();
@@ -233,6 +241,33 @@ public:
         if (sh_.on_visibility_changed) sh_.on_visibility_changed();
     }
 
+    void update_capture_copied(uint64_t job_id, bool copied) {
+        if (!shown_ || color_mode_ || job_id == 0 || capture_job_id_ != job_id) return;
+        if (copied_ == copied) return;
+        copied_ = copied;
+        full_dirty_ = true;
+        render();
+    }
+
+    void update_capture_saved(uint64_t job_id, const std::wstring& path, int64_t entry_id, bool ok) {
+        if (!shown_ || color_mode_ || job_id == 0 || capture_job_id_ != job_id) return;
+        saving_ = false;
+        save_failed_ = !ok;
+        if (ok) {
+            path_ = path;
+            entry_id_ = entry_id;
+            if (hovered_ && has_actions()) {
+                overlay_alpha_.set(1.0f, true);
+            }
+        } else {
+            path_.clear();
+            entry_id_ = 0;
+        }
+        full_dirty_ = true;
+        ensure_anim_timer();
+        render();
+    }
+
     void hide_immediate() noexcept {
         if (!hwnd_) return;
         const bool was = shown_;
@@ -242,6 +277,10 @@ public:
         hovered_ = false;
         pressed_id_ = IdNone;
         entry_id_ = 0;
+        capture_job_id_ = 0;
+        saving_ = false;
+        save_failed_ = false;
+        saving_phase_ = 0.0f;
         opacity_.snap(0.0f);
         overlay_alpha_.snap(0.0f);
         btn_hover_.set(IdNone, 0, false);
@@ -249,7 +288,6 @@ public:
         reset_draw_cache();
         std::wstring{}.swap(path_);
         thumb_bmp_.reset();
-        target_.release();
         cloak_window(hwnd_, true);
         ShowWindow(hwnd_, SW_HIDE);
         if (was && sh_.on_visibility_changed) sh_.on_visibility_changed();
@@ -281,7 +319,7 @@ private:
     };
 
     [[nodiscard]] bool has_actions() const noexcept {
-        return !color_mode_ && !path_.empty();
+        return !color_mode_ && !saving_ && !path_.empty();
     }
 
     [[nodiscard]] static ActionBarLayout compute_action_bar(D2D1_SIZE_F sz) noexcept {
@@ -390,6 +428,7 @@ private:
         last_drawn_btn_out_ = -1.0f;
         last_drawn_btn_id_ = IdNone;
         last_drawn_btn_prev_ = IdNone;
+        last_drawn_saving_ = false;
     }
 
     bool step_anim() {
@@ -398,7 +437,11 @@ private:
         const float dt = std::clamp(std::chrono::duration<float>(now - last_tick_).count(), 0.001f, 0.1f);
         last_tick_ = now;
 
-        if (!hovered_ && !fading_out_) {
+        if (saving_) {
+            saving_phase_ += dt;
+            if (saving_phase_ >= 1.2f) saving_phase_ -= 1.2f;
+        }
+        if (!hovered_ && !fading_out_ && !saving_) {
             elapsed_s_ += dt;
             if (elapsed_s_ >= timeout_s_) {
                 fading_out_ = true;
@@ -412,7 +455,7 @@ private:
             hide_immediate();
             return false;
         }
-        return shown_ && (!hovered_ || opacity_.active(0.005f) || overlay_alpha_.active(0.005f) || btn_moving);
+        return shown_ && (saving_ || !hovered_ || opacity_.active(0.005f) || overlay_alpha_.active(0.005f) || btn_moving);
     }
 
     void render(bool force_full = false) {
@@ -424,6 +467,7 @@ private:
         const float bar_w = (sz.width - 20.0f) * frac;
 
         const bool need_full = force_full || full_dirty_ ||
+                               saving_ || (saving_ != last_drawn_saving_) ||
                                std::abs(alpha - last_drawn_alpha_) > 0.001f ||
                                std::abs(ov - last_drawn_overlay_) > 0.001f ||
                                hovered_ != last_drawn_hovered_ ||
@@ -471,6 +515,14 @@ private:
                     const D2D1_RECT_F badge = rect(img_r.right - 46.0f, img_r.top + 6.0f, 40.0f, 18.0f);
                     cv.fill_round(badge, 5.0f, with_alpha(cv.theme().surface_lowest, 0.85f));
                     cv.text(video_badge_, badge, Font::Label, cv.theme().amber, Align::Center);
+                } else if (saving_) {
+                    const float pulse = 0.45f + (0.55f * (0.5f + (0.5f * std::sin(saving_phase_ * 5.2359877f))));
+                    const D2D1_RECT_F badge = rect(img_r.right - 74.0f, img_r.top + 6.0f, 68.0f, 20.0f);
+                    cv.fill_round(badge, 6.0f, with_alpha(cv.theme().surface_lowest, 0.88f));
+                    cv.stroke_round(badge, 6.0f, with_alpha(cv.theme().outline_variant, 0.7f), 1.0f);
+                    cv.fill_circle({.x = badge.left + 10.0f, .y = badge.top + 10.0f}, 3.2f, with_alpha(cv.theme().primary, pulse));
+                    cv.text(L"Saving…", rect(badge.left + 17.0f, badge.top, width(badge) - 21.0f, height(badge)),
+                            Font::Label, cv.theme().on_surface);
                 }
 
                 // Hover-only quick action pill (Open, Show in Explorer, Delete)
@@ -513,6 +565,8 @@ private:
                     const D2D1_COLOR_F action_fg =
                         btn_hover_.id == IdBtnDelete ? cv.theme().error : cv.theme().primary;
                     cv.text(action_lbl, footer_r, Font::Caption, action_fg);
+                } else if (saving_ && hovered_) {
+                    cv.text(L"Saving to disk…", footer_r, Font::Caption, cv.theme().primary);
                 } else {
                     FixedWString<64> meta;
                     if (meta_w_ > 0 && meta_h_ > 0) {
@@ -523,12 +577,30 @@ private:
                         meta.assign(L"Captured");
                     }
                     if (copied_) meta.append(L"  •  Copied");
-                    cv.text(meta, footer_r, Font::Caption, cv.theme().on_surface_variant);
+                    if (saving_) {
+                        meta.append(L"  •  Saving…");
+                    } else if (save_failed_) {
+                        meta.append(L"  •  Save failed");
+                    }
+                    cv.text(meta, footer_r, Font::Caption, save_failed_ ? cv.theme().error : cv.theme().on_surface_variant);
                 }
             }
 
-            // Auto-hide countdown bar
-            if (bar_w > 1.0f) {
+            // Indeterminate saving sweep or auto-hide countdown bar
+            const float track_w = std::max(0.0f, sz.width - 20.0f);
+            if (saving_ && track_w > 4.0f) {
+                const D2D1_RECT_F track_r = rect(10.0f, sz.height - 5.0f, track_w, 2.5f);
+                cv.fill_round(track_r, 1.2f, with_alpha(cv.theme().surface_highest, 0.7f));
+                const float t = std::clamp(saving_phase_ / 1.2f, 0.0f, 1.0f);
+                const float eased = t * t * (3.0f - (2.0f * t));
+                const float seg_w = track_w * 0.34f;
+                const float seg_l = 10.0f + ((track_w + seg_w) * eased) - seg_w;
+                const float cl = std::max(10.0f, seg_l);
+                const float cr = std::min(10.0f + track_w, seg_l + seg_w);
+                if (cr > cl + 1.0f) {
+                    cv.fill_round(D2D1::RectF(cl, sz.height - 5.0f, cr, sz.height - 2.5f), 1.2f, with_alpha(cv.theme().primary, 0.9f));
+                }
+            } else if (bar_w > 1.0f) {
                 cv.fill_round(rect(10.0f, sz.height - 5.0f, bar_w, 2.5f), 1.2f, with_alpha(cv.theme().primary, 0.85f));
             }
         });
@@ -542,6 +614,7 @@ private:
             last_drawn_btn_prev_ = btn_hover_.prev_id;
             last_drawn_btn_in_ = btn_hover_.in_anim.value;
             last_drawn_btn_out_ = btn_hover_.out_anim.value;
+            last_drawn_saving_ = saving_;
         }
     }
 
@@ -633,6 +706,7 @@ private:
                 const int down_id = self->pressed_id_;
                 self->pressed_id_ = IdNone;
                 if (down_id != IdNone && down_id != up_id) return 0;
+                if (self->saving_) return 0;
 
                 const std::wstring p = self->path_;
                 const int64_t eid = self->entry_id_;
@@ -662,6 +736,10 @@ private:
     wil::com_ptr<ID2D1Bitmap1> thumb_bmp_;
     std::wstring path_;
     int64_t entry_id_ = 0;
+    uint64_t capture_job_id_ = 0;
+    bool saving_ = false;
+    bool save_failed_ = false;
+    float saving_phase_ = 0.0f;
     uint32_t meta_w_ = 0;
     uint32_t meta_h_ = 0;
     bool is_video_ = false;
@@ -691,6 +769,7 @@ private:
     int last_drawn_btn_prev_ = IdNone;
     float last_drawn_btn_in_ = -1.0f;
     float last_drawn_btn_out_ = -1.0f;
+    bool last_drawn_saving_ = false;
 };
 
 } // namespace capusy::ui

@@ -52,15 +52,23 @@ enum TrayMenuId : uint8_t {
     IdTrayQuit,
 };
 
-struct SaveJob {
-    Raster raster;
+struct EncodeJob {
+    uint64_t job_id = 0;
+    std::shared_ptr<const Raster> raster;
+    std::shared_ptr<CapturePipelineState> state;
+    fs::path path;
     CaptureMode mode = CaptureMode::Full;
-    fs::path save_dir;
-    bool split_by_month = true;
+    int64_t created_at = 0;
     ImageFormat image_format = ImageFormat::Png;
     int image_quality = 90;
-    bool auto_copy = true;
     WindowInfo window_info;
+};
+
+struct DiskWriteJob {
+    uint64_t job_id = 0;
+    std::shared_ptr<CapturePipelineState> state;
+    fs::path path;
+    CaptureEntry entry;
 };
 
 class CapusyApp {
@@ -106,7 +114,7 @@ public:
         }
 
         wire_callbacks();
-        start_saver_worker();
+        start_capture_workers();
         add_tray();
         register_hotkeys(true);
 
@@ -134,7 +142,8 @@ public:
         if (region_overlay_) region_overlay_->cancel();
         if (rec_overlay_) rec_overlay_->hide();
         recorder_.stop_sync();
-        stop_saver_worker();
+        stop_capture_workers();
+        sh_.pending_captures.clear();
         sh_.thumbs.stop();
         sh_.previews.stop();
         if (toast_win_) toast_win_->hide_immediate();
@@ -263,10 +272,14 @@ private:
     // ------------------------------------------------------------------------------------------
 
     void trigger_full_screenshot() {
-        // Immediate capture with zero rate limits! Every press snapshots right now and saves asynchronously.
+        // Immediate capture with zero rate limits! Keep the shared GPU device warm so WGC and ToastWindow reuse it.
+        if (!sh_.gfx.ensure_device(nullptr)) return;
         WindowInfo win_info = foreground_window_info();
         auto cap = capture_virtual_screen(sh_.settings.capture_cursor, sh_.gfx.d3d());
-        if (!cap) return;
+        if (!cap) {
+            schedule_idle_trim();
+            return;
+        }
         enqueue_save(std::move(cap->raster), CaptureMode::Full, std::move(win_info));
     }
 
@@ -470,91 +483,201 @@ private:
         schedule_idle_trim();
     }
 
-    void start_saver_worker() {
-        saver_stop_ = false;
-        saver_thread_ = std::jthread([this](const std::stop_token& st) {
+    void start_capture_workers() {
+        encode_stop_ = false;
+        disk_stop_ = false;
+
+        // Stage 1: CPU in-memory image encoding (unblocks PNG clipboard format as soon as encoded, zero disk I/O)
+        encoder_thread_ = std::jthread([this] {
             const ulp::win::COMWrapper<false> com{static_cast<DWORD>(COINIT_MULTITHREADED)};
             wil::com_ptr<IWICImagingFactory> wic;
             (void)CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
-            while (!st.stop_requested()) {
-                SaveJob job;
+            for (;;) {
+                EncodeJob job;
                 {
-                    std::unique_lock lk{saver_mx_};
-                    saver_cv_.wait(lk, [&] { return saver_stop_ || st.stop_requested() || !saver_queue_.empty(); });
-                    if (saver_stop_ || st.stop_requested()) return;
-                    job = std::move(saver_queue_.front());
-                    saver_queue_.pop_front();
+                    std::unique_lock lk{encode_mx_};
+                    encode_cv_.wait(lk, [&] { return encode_stop_ || !encode_queue_.empty(); });
+                    if (encode_queue_.empty()) return;
+                    job = std::move(encode_queue_.front());
+                    encode_queue_.pop_front();
                 }
 
-                const std::wstring prefix = job.window_info.process_name.empty() ? std::wstring{} : to_wide(job.window_info.process_name);
-                const fs::path path = make_capture_path(job.save_dir, image_format_ext(job.image_format), job.split_by_month, prefix);
-                uint64_t bytes = 0;
-                if (!save_raster_image(job.raster, path, job.image_format, job.image_quality, &bytes, wic.get())) continue;
+                auto encoded = job.raster
+                    ? encode_raster_image(*job.raster, job.image_format, job.image_quality, wic.get())
+                    : std::nullopt;
+                const uint32_t cap_w = job.raster ? job.raster->w : 0u;
+                const uint32_t cap_h = job.raster ? job.raster->h : 0u;
+                job.raster.reset();
 
-                CaptureEntry entry;
-                entry.path = to_utf8(path.wstring());
-                entry.kind = CaptureKind::Image;
-                entry.mode = job.mode;
-                entry.created_at = unix_now();
-                entry.width = job.raster.w;
-                entry.height = job.raster.h;
-                entry.size_bytes = bytes;
-                entry.window_title = std::move(job.window_info.title);
-                entry.process_name = std::move(job.window_info.process_name);
-                entry.format = std::string{image_format_label_utf8(job.image_format)};
-                (void)sh_.history.insert(entry);
-
-                // Prepare clipboard DIB + PNG bytes off the UI thread so clipboard update is instant
-                ClipboardPayload clip;
-                if (job.auto_copy) {
-                    const std::wstring wpath = path.wstring();
-                    clip.paths.push_back(wpath);
-                    populate_clipboard_payload(clip, &job.raster, &wpath);
+                if (!encoded || encoded->empty()) {
+                    if (job.state) job.state->publish_encoded({}, false);
+                    sh_.call([this, job_id = job.job_id] {
+                        on_screenshot_saved(job_id, {}, 0, false);
+                    });
+                    continue;
                 }
 
-                sh_.call([this, path = path.wstring(), entry_id = entry.id, raster = std::move(job.raster),
-                          clip = std::move(clip), auto_copy = job.auto_copy] mutable {
-                    bool copied = false;
-                    if (auto_copy && !clip.paths.empty()) {
-                        if (const auto obj = clipboard_data_object(clip)) {
-                            copied = SUCCEEDED(OleSetClipboard(obj.get()));
-                        }
-                    }
-                    if (history_win_->visible()) history_win_->reload_entries(false);
-                    if (sh_.settings.show_corner_toast) {
-                        toast_win_->show_capture(path, &raster, raster.w, raster.h, false, copied, L"MP4", entry_id);
-                    }
-                    schedule_idle_trim();
+                const auto byte_size = static_cast<uint64_t>(encoded->size());
+                if (job.state) job.state->publish_encoded(std::move(*encoded), true);
+
+                DiskWriteJob djob;
+                djob.job_id = job.job_id;
+                djob.state = std::move(job.state);
+                djob.path = std::move(job.path);
+                djob.entry.path = to_utf8(djob.path.wstring());
+                djob.entry.kind = CaptureKind::Image;
+                djob.entry.mode = job.mode;
+                djob.entry.created_at = job.created_at;
+                djob.entry.width = cap_w;
+                djob.entry.height = cap_h;
+                djob.entry.size_bytes = byte_size;
+                djob.entry.window_title = std::move(job.window_info.title);
+                djob.entry.process_name = std::move(job.window_info.process_name);
+                djob.entry.format = std::string{image_format_label_utf8(job.image_format)};
+
+                {
+                    const std::scoped_lock lk{disk_mx_};
+                    disk_queue_.push_back(std::move(djob));
+                }
+                disk_cv_.notify_one();
+            }
+        });
+
+        // Stage 2: Disk write -> unblock CF_HDROP -> deferred SQLite insert -> UI completion
+        disk_thread_ = std::jthread([this] {
+            for (;;) {
+                DiskWriteJob job;
+                {
+                    std::unique_lock lk{disk_mx_};
+                    disk_cv_.wait(lk, [&] { return disk_stop_ || !disk_queue_.empty(); });
+                    if (disk_queue_.empty()) return;
+                    job = std::move(disk_queue_.front());
+                    disk_queue_.pop_front();
+                }
+
+                const auto bytes = job.state ? job.state->wait_encoded(0u) : std::span<const uint8_t>{};
+                const bool saved = !bytes.empty() && write_encoded_image_file(job.path, bytes);
+                if (job.state) job.state->publish_saved(saved);
+
+                int64_t entry_id = 0;
+                if (saved) {
+                    (void)sh_.history.insert(job.entry);
+                    entry_id = job.entry.id;
+                }
+
+                sh_.call([this, job_id = job.job_id, wpath = job.path.wstring(), entry_id, saved] {
+                    on_screenshot_saved(job_id, wpath, entry_id, saved);
                 });
             }
         });
     }
 
-    void stop_saver_worker() noexcept {
+    void stop_capture_workers() noexcept {
+        // Drain encoder first so every encoded capture is handed to the disk writer before shutdown.
         {
-            const std::scoped_lock lk{saver_mx_};
-            saver_stop_ = true;
+            const std::scoped_lock lk{encode_mx_};
+            encode_stop_ = true;
         }
-        saver_cv_.notify_all();
-        if (saver_thread_.joinable()) saver_thread_.join();
+        encode_cv_.notify_all();
+        if (encoder_thread_.joinable()) encoder_thread_.join();
+
+        {
+            const std::scoped_lock lk{disk_mx_};
+            disk_stop_ = true;
+        }
+        disk_cv_.notify_all();
+        if (disk_thread_.joinable()) disk_thread_.join();
     }
 
-    void enqueue_save(Raster&& raster, CaptureMode mode, WindowInfo&& win_info = {}) {
-        SaveJob job{
-            .raster = std::move(raster),
+    void on_screenshot_saved(uint64_t job_id, const std::wstring& path, int64_t entry_id, bool saved) {
+        std::erase_if(sh_.pending_captures, [job_id](const PendingCapture& p) noexcept {
+            return p.job_id == job_id;
+        });
+        if (in_flight_saves_ > 0) --in_flight_saves_;
+
+        if (toast_win_) {
+            toast_win_->update_capture_saved(job_id, path, entry_id, saved);
+        }
+        if (history_win_) {
+            history_win_->on_capture_saved(job_id, saved ? entry_id : 0);
+        }
+        if (settings_win_ && settings_win_->visible()) {
+            settings_win_->sync_and_invalidate();
+        }
+        schedule_idle_trim();
+    }
+
+    void enqueue_save(Raster&& raster, CaptureMode mode, WindowInfo win_info = {}) {
+        const uint64_t job_id = ++capture_job_seq_;
+        const ImageFormat fmt = sh_.settings.resolved_image_format();
+        const std::wstring prefix = win_info.process_name.empty() ? std::wstring{} : to_wide(win_info.process_name);
+        const fs::path save_dir = resolve_save_dir_path(sh_.settings);
+        const fs::path path = make_capture_path(save_dir, image_format_ext(fmt), sh_.settings.split_by_month, prefix);
+        const std::wstring wpath = path.wstring();
+        const int64_t created_at = unix_now();
+        const uint32_t cap_w = raster.w;
+        const uint32_t cap_h = raster.h;
+
+        const auto shared_raster = std::make_shared<const Raster>(std::move(raster));
+        const auto state = std::make_shared<CapturePipelineState>();
+        state->path = wpath;
+        state->has_png_format = (fmt == ImageFormat::Png);
+
+        ++in_flight_saves_;
+        if (tray_hwnd_) KillTimer(tray_hwnd_, TIMER_IDLE_TRIM);
+
+        // 1. Start in-memory encoding + disk write + SQLite insert in parallel on background workers.
+        EncodeJob job{
+            .job_id = job_id,
+            .raster = shared_raster,
+            .state = state,
+            .path = path,
             .mode = mode,
-            .save_dir = resolve_save_dir(sh_.settings),
-            .split_by_month = sh_.settings.split_by_month,
-            .image_format = sh_.settings.resolved_image_format(),
+            .created_at = created_at,
+            .image_format = fmt,
             .image_quality = sh_.settings.image_quality,
-            .auto_copy = sh_.settings.auto_copy_clipboard,
-            .window_info = std::move(win_info),
+            .window_info = win_info,
         };
         {
-            const std::scoped_lock lk{saver_mx_};
-            saver_queue_.push_back(std::move(job));
+            const std::scoped_lock lk{encode_mx_};
+            encode_queue_.push_back(std::move(job));
         }
-        saver_cv_.notify_one();
+        encode_cv_.notify_one();
+
+        // 2. Surface a temporary loading entry in History immediately from the in-memory raster.
+        PendingCapture pending;
+        pending.job_id = job_id;
+        pending.entry.id = -static_cast<int64_t>(job_id);
+        pending.entry.path = to_utf8(wpath);
+        pending.entry.kind = CaptureKind::Image;
+        pending.entry.mode = mode;
+        pending.entry.created_at = created_at;
+        pending.entry.width = cap_w;
+        pending.entry.height = cap_h;
+        pending.entry.size_bytes = 0;
+        pending.entry.window_title = std::move(win_info.title);
+        pending.entry.process_name = std::move(win_info.process_name);
+        pending.entry.format = std::string{image_format_label_utf8(fmt)};
+        pending.raster = shared_raster;
+        pending.state = state;
+        sh_.pending_captures.push_back(std::move(pending));
+        if (history_win_ && history_win_->visible()) {
+            history_win_->on_pending_capture_added();
+        }
+
+        // 3. Show the corner thumbnail toast immediately with a "Saving…" state (zero disk wait).
+        const bool auto_copy = sh_.settings.auto_copy_clipboard;
+        if (sh_.settings.show_corner_toast) {
+            toast_win_->show_capture(L"", shared_raster.get(), cap_w, cap_h, false, false, L"MP4", 0, true, job_id);
+        }
+
+        // 4. Put the in-memory capture on the clipboard immediately (instant CF_DIB, zero Shell/disk stalls).
+        if (auto_copy) {
+            const bool copied = copy_live_capture_to_clipboard(shared_raster, state);
+            if (sh_.settings.show_corner_toast) {
+                toast_win_->update_capture_copied(job_id, copied);
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -690,6 +813,7 @@ private:
                (region_overlay_ && region_overlay_->active()) ||
                (rec_overlay_ && rec_overlay_->visible()) ||
                recorder_.recording() ||
+               in_flight_saves_ > 0 ||
                sh_.background_jobs > 0;
     }
 
@@ -697,8 +821,9 @@ private:
         if (!tray_hwnd_) return;
         KillTimer(tray_hwnd_, TIMER_IDLE_TRIM);
         if (!any_ui_active()) {
-            // Release GPU device + caches after 5s of full idle so memory footprint drops to minimal.
-            SetTimer(tray_hwnd_, TIMER_IDLE_TRIM, 5000, nullptr);
+            // Release GPU device + caches after 15s of full idle so memory footprint drops without
+            // thrashing on closely spaced captures.
+            SetTimer(tray_hwnd_, TIMER_IDLE_TRIM, 15000, nullptr);
         }
     }
 
@@ -714,7 +839,6 @@ private:
 #ifdef CAPUSY_HAS_MIMALLOC_HEADER
         mi_collect(true);
 #endif
-        SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1184,11 +1308,20 @@ private:
     std::unique_ptr<RegionOverlay> region_overlay_;
     std::unique_ptr<RecordingOverlay> rec_overlay_;
 
-    std::mutex saver_mx_;
-    std::condition_variable saver_cv_;
-    std::deque<SaveJob> saver_queue_;
-    bool saver_stop_ = false;
-    std::jthread saver_thread_;
+    uint64_t capture_job_seq_ = 0;
+    size_t in_flight_saves_ = 0;
+
+    std::mutex encode_mx_;
+    std::condition_variable encode_cv_;
+    std::deque<EncodeJob> encode_queue_;
+    bool encode_stop_ = false;
+    std::jthread encoder_thread_;
+
+    std::mutex disk_mx_;
+    std::condition_variable disk_cv_;
+    std::deque<DiskWriteJob> disk_queue_;
+    bool disk_stop_ = false;
+    std::jthread disk_thread_;
 };
 
 int run_apply_update(DWORD wait_pid, const fs::path& staging_root, const fs::path& target_dir, bool open_about) {

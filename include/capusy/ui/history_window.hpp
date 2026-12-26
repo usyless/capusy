@@ -15,6 +15,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace capusy::ui {
@@ -164,6 +165,9 @@ public:
 
         sh_.previews.clear();
         sh_.thumbs.clear();
+        pending_bmps_.clear();
+        pending_rows_.clear();
+        pending_rows_.shrink_to_fit();
         page_cache_.clear();
         page_cache_.shrink_to_fit();
         search_ids_.clear();
@@ -199,12 +203,43 @@ public:
         }
     }
 
-    void reload_entries(bool keep_selection = true, bool sync_media = true) {
+    void reload_entries(bool keep_selection = true, bool sync_media = true, int64_t preferred_override = 0) {
         if (hwnd_) KillTimer(hwnd_, TIMER_SEARCH);
-        const int64_t prev_id = (keep_selection && focused_row_) ? focused_row_->entry.id : -1;
+        const int64_t prev_id = (preferred_override != 0)
+            ? preferred_override
+            : ((keep_selection && focused_row_) ? focused_row_->entry.id : 0);
         const auto filter = current_filter_kind();
-        unfiltered_count_ = sh_.history.count(filter).value_or(0);
+        const uint64_t db_unfiltered = sh_.history.count(filter).value_or(0);
+        uint64_t pending_unfiltered = 0;
+        for (const auto& p : sh_.pending_captures) {
+            if (!filter || p.entry.kind == *filter) ++pending_unfiltered;
+        }
+        unfiltered_count_ = db_unfiltered + pending_unfiltered;
         apply_search_filter(prev_id, keep_selection, sync_media);
+    }
+
+    void on_pending_capture_added() {
+        if (!visible()) return;
+        reload_entries(false);
+        if (!pending_rows_.empty()) start_anim();
+    }
+
+    void on_capture_saved(uint64_t job_id, int64_t saved_entry_id) {
+        const int64_t pending_id = -static_cast<int64_t>(job_id);
+        pending_bmps_.erase(pending_id);
+        if (!visible()) return;
+
+        int64_t preferred = 0;
+        if (focused_row_ && focused_row_->entry.id == pending_id && saved_entry_id > 0) {
+            preferred = saved_entry_id;
+        }
+        if (selection_.ids.erase(pending_id) > 0 && saved_entry_id > 0) {
+            selection_.ids.insert(saved_entry_id);
+        }
+        if (selection_.anchor_id == pending_id) {
+            selection_.anchor_id = saved_entry_id;
+        }
+        reload_entries(true, true, preferred);
     }
 
     void close_video_if_matching(std::wstring_view path) noexcept {
@@ -215,9 +250,9 @@ public:
         }
     }
 
-    void apply_search_filter(int64_t preferred_id = -1, bool keep_selection = true, bool sync_media = true) {
+    void apply_search_filter(int64_t preferred_id = 0, bool keep_selection = true, bool sync_media = true) {
         if (hwnd_) KillTimer(hwnd_, TIMER_SEARCH);
-        if (preferred_id < 0 && keep_selection && focused_row_) {
+        if (preferred_id == 0 && keep_selection && focused_row_) {
             preferred_id = focused_row_->entry.id;
         }
         const std::wstring q = lower(trim(search_field_.text));
@@ -226,19 +261,25 @@ public:
         page_cache_.clear();
         page_clock_ = 0;
         search_ids_.clear();
+        pending_rows_.clear();
 
         if (q.empty()) {
             search_active_ = false;
             search_query_utf8_.clear();
             search_ids_.shrink_to_fit();
-            total_count_ = static_cast<int>(std::min<uint64_t>(unfiltered_count_, static_cast<uint64_t>(std::numeric_limits<int>::max())));
+            rebuild_pending_rows(filter, {});
+            const uint64_t db_count = sh_.history.count(filter).value_or(0);
+            const uint64_t total = static_cast<uint64_t>(pending_rows_.size()) + db_count;
+            total_count_ = static_cast<int>(std::min<uint64_t>(total, static_cast<uint64_t>(std::numeric_limits<int>::max())));
         } else {
             search_active_ = true;
             search_query_utf8_ = to_utf8(q);
+            rebuild_pending_rows(filter, search_query_utf8_);
             if (auto ids = sh_.history.search_ids(search_query_utf8_, filter)) {
                 search_ids_ = std::move(*ids);
             }
-            total_count_ = static_cast<int>(std::min<size_t>(search_ids_.size(), static_cast<size_t>(std::numeric_limits<int>::max())));
+            const uint64_t total = static_cast<uint64_t>(pending_rows_.size()) + static_cast<uint64_t>(search_ids_.size());
+            total_count_ = static_cast<int>(std::min<uint64_t>(total, static_cast<uint64_t>(std::numeric_limits<int>::max())));
         }
 
         reconcile_selection(keep_selection, preferred_id);
@@ -246,6 +287,7 @@ public:
 
         if (sync_media) sync_preview_media();
         clamp_scroll();
+        if (!pending_rows_.empty()) start_anim();
         invalidate();
     }
 
@@ -270,6 +312,7 @@ public:
 
     void reset_gpu() {
         video_.reset_gpu();
+        pending_bmps_.clear();
         target_.release();
         full_dirty_ = true;
         pending_dirty_.clear();
@@ -407,6 +450,106 @@ private:
         return std::nullopt;
     }
 
+    [[nodiscard]] static bool is_pending_id(int64_t id) noexcept {
+        return id < 0;
+    }
+
+    [[nodiscard]] int pending_count() const noexcept {
+        return static_cast<int>(pending_rows_.size());
+    }
+
+    [[nodiscard]] bool selected_has_saved_entries() const noexcept {
+        return std::ranges::any_of(selection_.ids, [](int64_t id) noexcept {
+            return !is_pending_id(id);
+        });
+    }
+
+    [[nodiscard]] static bool matches_pending_query(const CaptureEntry& e, std::string_view query_lower_utf8) {
+        if (query_lower_utf8.empty()) return true;
+        const std::string_view mode_str = (e.mode == CaptureMode::Full)
+            ? std::string_view{"full screen"}
+            : (e.mode == CaptureMode::Region ? std::string_view{"region"} : std::string_view{"recording video"});
+        std::array<char, 48> time_buf; // NOLINT(cppcoreguidelines-pro-type-member-init)
+        std::string_view time_str;
+        bool time_ready = false;
+
+        size_t pos = 0;
+        while (pos < query_lower_utf8.size()) {
+            while (pos < query_lower_utf8.size() && (query_lower_utf8[pos] == ' ' || query_lower_utf8[pos] == '\t')) ++pos;
+            if (pos >= query_lower_utf8.size()) break;
+            const size_t start = pos;
+            while (pos < query_lower_utf8.size() && query_lower_utf8[pos] != ' ' && query_lower_utf8[pos] != '\t') ++pos;
+            const std::string_view tok = query_lower_utf8.substr(start, pos - start);
+            if (tok.empty()) continue;
+
+            const bool ascii = capusy::detail::hs_is_ascii(tok);
+            bool matched = capusy::detail::hs_field_contains(e.path, tok, ascii) ||
+                           capusy::detail::hs_field_contains(e.window_title, tok, ascii) ||
+                           capusy::detail::hs_field_contains(e.process_name, tok, ascii) ||
+                           capusy::detail::hs_field_contains(e.format, tok, ascii) ||
+                           (ascii && capusy::detail::hs_contains_ascii_ci(mode_str, tok));
+            if (!matched && ascii) {
+                if (!time_ready) {
+                    time_str = capusy::detail::hs_format_local_search_time(e.created_at, time_buf);
+                    time_ready = true;
+                }
+                matched = capusy::detail::hs_contains_ascii_ci(time_str, tok);
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    void rebuild_pending_rows(std::optional<CaptureKind> filter, std::string_view query_lower_utf8) {
+        pending_rows_.clear();
+        for (const auto& pending : std::views::reverse(sh_.pending_captures)) {
+            if (filter && pending.entry.kind != *filter) continue;
+            if (!matches_pending_query(pending.entry, query_lower_utf8)) continue;
+            RowItem ri;
+            ri.entry = pending.entry;
+            build_row_cache(ri.entry, ri.cache);
+            ri.cache_built = true;
+            pending_rows_.push_back(std::move(ri));
+        }
+    }
+
+    [[nodiscard]] ID2D1Bitmap1* pending_bitmap_for(int64_t pending_id) {
+        if (!is_pending_id(pending_id) || !target_.ready()) return nullptr;
+        if (const auto it = pending_bmps_.find(pending_id); it != pending_bmps_.end()) {
+            return it->second.get();
+        }
+        const PendingCapture* p = sh_.find_pending_by_entry_id(pending_id);
+        if (!p || !p->raster || p->raster->w == 0 || p->raster->h == 0) return nullptr;
+        const Raster& r = *p->raster;
+        if (r.pixels.size() < static_cast<size_t>(r.w) * r.h * 4u) return nullptr;
+
+        wil::com_ptr<ID2D1Bitmap1> bmp;
+        const auto props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+        constexpr uint32_t MAX_SIDE = 2048u;
+        if (r.w <= MAX_SIDE && r.h <= MAX_SIDE) {
+            (void)target_.dc()->CreateBitmap(D2D1::SizeU(r.w, r.h), r.pixels.data(), r.w * 4u, &props, &bmp);
+        } else {
+            const auto [sw, sh_px] = fit_scaled_size(r.w, r.h, MAX_SIDE);
+            std::vector<uint8_t> scaled(static_cast<size_t>(sw) * sh_px * 4u);
+            for (uint32_t yy = 0; yy < sh_px; ++yy) {
+                const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * r.h) / sh_px);
+                const uint8_t* srow = r.pixels.data() + (static_cast<size_t>(sy) * r.w * 4u);
+                uint8_t* drow = scaled.data() + (static_cast<size_t>(yy) * sw * 4u);
+                for (uint32_t xx = 0; xx < sw; ++xx) {
+                    const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * r.w) / sw);
+                    std::memcpy(drow + (static_cast<size_t>(xx) * 4u), srow + (static_cast<size_t>(sx) * 4u), 4u);
+                }
+            }
+            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scaled.data(), sw * 4u, &props, &bmp);
+        }
+        if (!bmp) return nullptr;
+        ID2D1Bitmap1* raw = bmp.get();
+        pending_bmps_.emplace(pending_id, std::move(bmp));
+        return raw;
+    }
+
     static void build_row_cache(const CaptureEntry& e, RowCache& rc) {
         rc.wpath = to_wide(e.path);
         const size_t slash = rc.wpath.find_last_of(L"\\/");
@@ -434,7 +577,10 @@ private:
             if (!rc.line2.empty()) rc.line2 += L"  •  ";
             append_to(rc.line2, to_fixed_wstr<16>(e.width), L"×", to_fixed_wstr<16>(e.height));
         }
-        if (e.size_bytes > 0) {
+        if (is_pending_id(e.id)) {
+            if (!rc.line2.empty()) rc.line2 += L"  •  ";
+            rc.line2 += L"Saving…";
+        } else if (e.size_bytes > 0) {
             if (!rc.line2.empty()) rc.line2 += L"  •  ";
             rc.line2 += std::wstring_view{format_size(e.size_bytes)};
         }
@@ -447,8 +593,13 @@ private:
 
     [[nodiscard]] const RowItem* row_at(int idx) const {
         if (idx < 0 || idx >= total_count_) return nullptr;
-        const int page_idx = idx / PAGE_SIZE;
-        const int local_idx = idx % PAGE_SIZE;
+        const int pcount = pending_count();
+        if (idx < pcount) {
+            return &pending_rows_[static_cast<size_t>(idx)];
+        }
+        const int db_idx = idx - pcount;
+        const int page_idx = db_idx / PAGE_SIZE;
+        const int local_idx = db_idx % PAGE_SIZE;
 
         for (CachedPage& p : page_cache_) {
             if (p.page_index == page_idx) {
@@ -491,7 +642,7 @@ private:
             page_cache_.push_back(std::move(page));
             slot = &page_cache_.back();
         } else {
-            const int focus_page = (selection_.focus >= 0) ? (selection_.focus / PAGE_SIZE) : -1;
+            const int focus_page = (selection_.focus >= pcount) ? ((selection_.focus - pcount) / PAGE_SIZE) : -1;
             size_t victim = 0;
             uint64_t oldest = std::numeric_limits<uint64_t>::max();
             for (size_t i = 0; i < page_cache_.size(); ++i) {
@@ -514,7 +665,10 @@ private:
 
     [[nodiscard]] std::optional<int64_t> id_at(int idx) const {
         if (idx < 0 || idx >= total_count_) return std::nullopt;
-        if (search_active_) return search_ids_[static_cast<size_t>(idx)];
+        const int pcount = pending_count();
+        if (idx < pcount) return pending_rows_[static_cast<size_t>(idx)].entry.id;
+        const int db_idx = idx - pcount;
+        if (search_active_) return search_ids_[static_cast<size_t>(db_idx)];
         if (const RowItem* item = row_at(idx)) return item->entry.id;
         return std::nullopt;
     }
@@ -525,26 +679,46 @@ private:
         lo = std::clamp(lo, 0, total_count_ - 1);
         hi = std::clamp(hi, 0, total_count_ - 1);
         if (lo > hi) return out;
+        const int pcount = pending_count();
+        for (int i = lo; i <= std::min(hi, pcount - 1); ++i) {
+            out.push_back(pending_rows_[static_cast<size_t>(i)].entry.id);
+        }
+        if (hi < pcount) return out;
+        const int db_lo = std::max(0, lo - pcount);
+        const int db_hi = hi - pcount;
         if (search_active_) {
-            out.assign(search_ids_.begin() + lo, search_ids_.begin() + hi + 1);
+            const auto slo = static_cast<size_t>(db_lo);
+            const size_t shi = std::min<size_t>(static_cast<size_t>(db_hi) + 1u, search_ids_.size());
+            if (slo < shi) {
+                out.insert(out.end(), search_ids_.begin() + static_cast<ptrdiff_t>(slo),
+                           search_ids_.begin() + static_cast<ptrdiff_t>(shi));
+            }
             return out;
         }
-        if (auto ids = sh_.history.list_ids_range(hi - lo + 1, lo, current_filter_kind())) {
-            out = std::move(*ids);
+        if (auto ids = sh_.history.list_ids_range(db_hi - db_lo + 1, db_lo, current_filter_kind())) {
+            out.insert(out.end(), ids->begin(), ids->end());
         }
         return out;
     }
 
     [[nodiscard]] int find_index_of_id(int64_t id) const {
-        if (id < 0 || total_count_ <= 0) return -1;
+        if (id == 0 || total_count_ <= 0) return -1;
+        if (is_pending_id(id)) {
+            for (size_t i = 0; i < pending_rows_.size(); ++i) {
+                if (pending_rows_[i].entry.id == id) return static_cast<int>(i);
+            }
+            return -1;
+        }
+        const int pcount = pending_count();
         if (search_active_) {
             for (size_t i = 0; i < search_ids_.size(); ++i) {
-                if (search_ids_[i] == id) return static_cast<int>(i);
+                if (search_ids_[i] == id) return pcount + static_cast<int>(i);
             }
             return -1;
         }
         if (auto idx = sh_.history.find_row_index(id, current_filter_kind())) {
-            if (*idx >= 0 && *idx < total_count_) return *idx;
+            const int mapped = pcount + *idx;
+            if (*idx >= 0 && mapped < total_count_) return mapped;
         }
         return -1;
     }
@@ -601,7 +775,7 @@ private:
             selection_.ids.reserve(selection_.ids.size() + range_ids.size());
             for (const int64_t rid : range_ids) selection_.ids.insert(rid);
             selection_.anchor = base;
-            selection_.anchor_id = id_at(base).value_or(-1);
+            selection_.anchor_id = id_at(base).value_or(0);
             selection_.focus = idx;
             refresh_focused_row();
             sel_summary_dirty_ = true;
@@ -675,7 +849,7 @@ private:
             selection_.ids.reserve(range_ids.size());
             for (const int64_t rid : range_ids) selection_.ids.insert(rid);
             selection_.anchor = base;
-            selection_.anchor_id = id_at(base).value_or(-1);
+            selection_.anchor_id = id_at(base).value_or(0);
             selection_.focus = next;
             refresh_focused_row();
             sel_summary_dirty_ = true;
@@ -702,13 +876,13 @@ private:
         if (selection_.focus < 0 || selection_.focus >= total_count_) selection_.focus = 0;
         if (selection_.anchor < 0 || selection_.anchor >= total_count_) {
             selection_.anchor = selection_.focus;
-            selection_.anchor_id = id_at(selection_.anchor).value_or(-1);
+            selection_.anchor_id = id_at(selection_.anchor).value_or(0);
         }
         refresh_focused_row();
         sel_summary_dirty_ = true;
     }
 
-    void reconcile_selection(bool keep_selection, int64_t preferred_focus_id = -1) {
+    void reconcile_selection(bool keep_selection, int64_t preferred_focus_id = 0) {
         if (total_count_ <= 0) {
             selection_.clear();
             focused_row_.reset();
@@ -717,25 +891,36 @@ private:
         }
         if (!keep_selection) {
             selection_.ids.clear();
-            selection_.anchor_id = -1;
+            selection_.anchor_id = 0;
         } else if (!selection_.ids.empty()) {
+            std::unordered_set<int64_t> next_ids;
+            for (const auto& pr : pending_rows_) {
+                if (selection_.ids.contains(pr.entry.id)) next_ids.insert(pr.entry.id);
+            }
             if (search_active_) {
                 std::unordered_set<int64_t> visible;
                 visible.reserve(search_ids_.size());
                 for (const int64_t id : search_ids_) visible.insert(id);
-                std::erase_if(selection_.ids, [&](int64_t id) { return !visible.contains(id); });
+                for (const int64_t id : selection_.ids) {
+                    if (!is_pending_id(id) && visible.contains(id)) next_ids.insert(id);
+                }
             } else {
-                std::vector<int64_t> cur(selection_.ids.begin(), selection_.ids.end());
-                if (auto kept = sh_.history.filter_existing_ids(cur, current_filter_kind())) {
-                    selection_.ids = std::move(*kept);
-                } else {
-                    selection_.ids.clear();
+                std::vector<int64_t> db_cur;
+                db_cur.reserve(selection_.ids.size());
+                for (const int64_t id : selection_.ids) {
+                    if (!is_pending_id(id)) db_cur.push_back(id);
+                }
+                if (!db_cur.empty()) {
+                    if (auto kept = sh_.history.filter_existing_ids(db_cur, current_filter_kind())) {
+                        for (const int64_t id : *kept) next_ids.insert(id);
+                    }
                 }
             }
+            selection_.ids = std::move(next_ids);
         }
 
         selection_.focus = -1;
-        if (preferred_focus_id >= 0) {
+        if (preferred_focus_id != 0) {
             selection_.focus = find_index_of_id(preferred_focus_id);
         }
         if (selection_.focus < 0 && !selection_.ids.empty()) {
@@ -747,12 +932,12 @@ private:
         }
 
         selection_.anchor = -1;
-        if (selection_.anchor_id >= 0) {
+        if (selection_.anchor_id != 0) {
             selection_.anchor = find_index_of_id(selection_.anchor_id);
         }
         if (selection_.anchor < 0) {
             selection_.anchor = selection_.focus;
-            selection_.anchor_id = id_at(selection_.anchor).value_or(-1);
+            selection_.anchor_id = id_at(selection_.anchor).value_or(0);
         }
         refresh_focused_row();
         sel_summary_dirty_ = true;
@@ -771,11 +956,21 @@ private:
         if (selection_.count() == 1 && focused_row_ && selection_.contains(focused_row_->entry.id)) {
             return {focused_row_->entry};
         }
-        std::vector<int64_t> ids(selection_.ids.begin(), selection_.ids.end());
-        if (auto entries = sh_.history.get_by_ids_ordered(ids)) {
-            return std::move(*entries);
+        std::vector<CaptureEntry> out;
+        std::vector<int64_t> db_ids;
+        db_ids.reserve(selection_.ids.size());
+        for (const auto& pr : pending_rows_) {
+            if (selection_.contains(pr.entry.id)) out.push_back(pr.entry);
         }
-        return {};
+        for (const int64_t id : selection_.ids) {
+            if (!is_pending_id(id)) db_ids.push_back(id);
+        }
+        if (!db_ids.empty()) {
+            if (auto entries = sh_.history.get_by_ids_ordered(db_ids)) {
+                out.insert(out.end(), std::make_move_iterator(entries->begin()), std::make_move_iterator(entries->end()));
+            }
+        }
+        return out;
     }
 
     [[nodiscard]] const SelectionSummary& selection_summary() const {
@@ -791,8 +986,31 @@ private:
                     .total_bytes = focused_row_->entry.size_bytes,
                 };
             } else {
-                std::vector<int64_t> ids(selection_.ids.begin(), selection_.ids.end());
-                sel_summary_ = sh_.history.summarize_ids(ids).value_or(SelectionSummary{});
+                SelectionSummary sum{};
+                std::vector<int64_t> db_ids;
+                db_ids.reserve(selection_.ids.size());
+                for (const auto& pr : pending_rows_) {
+                    if (selection_.contains(pr.entry.id)) {
+                        ++sum.count;
+                        if (pr.entry.kind == CaptureKind::Video) {
+                            ++sum.video_count;
+                        } else {
+                            ++sum.image_count;
+                        }
+                        sum.total_bytes += pr.entry.size_bytes;
+                    }
+                }
+                for (const int64_t id : selection_.ids) {
+                    if (!is_pending_id(id)) db_ids.push_back(id);
+                }
+                if (!db_ids.empty()) {
+                    const SelectionSummary db_sum = sh_.history.summarize_ids(db_ids).value_or(SelectionSummary{});
+                    sum.count += db_sum.count;
+                    sum.image_count += db_sum.image_count;
+                    sum.video_count += db_sum.video_count;
+                    sum.total_bytes += db_sum.total_bytes;
+                }
+                sel_summary_ = sum;
             }
         }
         return sel_summary_;
@@ -928,7 +1146,10 @@ private:
         }
         const CaptureEntry& e = focused_row_->entry;
         const std::wstring& wpath = focused_row_->cache.wpath;
-        if (is_playable_video(e)) {
+        if (is_pending_id(e.id)) {
+            video_.close();
+            set_video_timer(false);
+        } else if (is_playable_video(e)) {
             if (visible() && sh_.gfx.d3d()) {
                 video_.open(wpath, sh_.gfx.d3d(), sh_.gfx.epoch(), true);
                 sync_video_timer();
@@ -1166,6 +1387,12 @@ private:
 
         bool moving = hover_.step(dt);
         if (tooltip_.step(dt)) moving = true;
+        if (!pending_rows_.empty()) {
+            loading_phase_ += raw_dt;
+            if (loading_phase_ >= 1.2f) loading_phase_ -= 1.2f;
+            full_dirty_ = true;
+            moving = true;
+        }
         const DirectManipulationDelta dm = direct_manip_.update();
         if (dm.dy != 0.0f) {
             const auto s = static_cast<double>(target_.scale());
@@ -1437,6 +1664,10 @@ private:
                 return true;
             }
             case IdActOpen:
+                if (!selected_has_saved_entries()) {
+                    title = L"Waiting for capture to finish saving…";
+                    return true;
+                }
                 if (sel_n > 1) {
                     title = sel_n > 8
                         ? L"Open first 8 selected items in default app (Enter)"
@@ -1446,9 +1677,17 @@ private:
                 }
                 return true;
             case IdActExplorer:
+                if (!selected_has_saved_entries()) {
+                    title = L"Waiting for capture to finish saving…";
+                    return true;
+                }
                 title = sel_n > 1 ? L"Show selected files in Explorer" : L"Show in Explorer";
                 return true;
             case IdActDelete:
+                if (!selected_has_saved_entries()) {
+                    title = L"Waiting for capture to finish saving…";
+                    return true;
+                }
                 title = sel_n > 1
                     ? ulp::str::concat_strings(L"Move ", format_count(sel_n).view(), L" files to Recycle Bin & remove from history (Del)")
                     : L"Move file to Recycle Bin & remove from history (Del)";
@@ -1615,38 +1854,58 @@ private:
             if (!item) continue;
             const D2D1_RECT_F rr = row_rect_at(i);
             const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
-            const auto tid = static_cast<uint64_t>(item->entry.id);
-            if (ID2D1Bitmap1* bmp = sh_.thumbs.get(tid)) {
-                cv.fill_bitmap_round(bmp, tr, 7.0f, ThumbFit::Crop);
+            if (is_pending_id(item->entry.id)) {
+                if (ID2D1Bitmap1* bmp = pending_bitmap_for(item->entry.id)) {
+                    cv.fill_bitmap_round(bmp, tr, 7.0f, ThumbFit::Crop);
+                }
             } else {
-                sh_.thumbs.request(tid, item->cache.wpath, thumb_px);
+                const auto tid = static_cast<uint64_t>(item->entry.id);
+                if (ID2D1Bitmap1* bmp = sh_.thumbs.get(tid)) {
+                    cv.fill_bitmap_round(bmp, tr, 7.0f, ThumbFit::Crop);
+                } else {
+                    sh_.thumbs.request(tid, item->cache.wpath, thumb_px);
+                }
             }
         }
 
-        // Pass 3: format badge backgrounds
+        // Pass 3: format / saving badge backgrounds
         for (const int i : vis_rows_) {
             const RowItem* item = row_at(i);
-            if (!item || item->cache.format.empty()) continue;
+            if (!item) continue;
+            const bool pending = is_pending_id(item->entry.id);
+            if (!pending && item->cache.format.empty()) continue;
             const D2D1_RECT_F rr = row_rect_at(i);
             const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
-            const float bw = std::max(30.0f, cv.measure(item->cache.format, Font::Label) + 8.0f);
+            const std::wstring_view lbl = pending ? std::wstring_view{L"SAVING"} : std::wstring_view{item->cache.format};
+            const float bw = std::max(pending ? 52.0f : 30.0f, cv.measure(lbl, Font::Label) + (pending ? 16.0f : 8.0f));
             const D2D1_RECT_F vb = rect(tr.right - bw - 3.0f, tr.bottom - 18.0f, bw, 15.0f);
-            cv.fill_round(vb, 4.0f, with_alpha(cv.theme().surface_lowest, 0.85f));
+            cv.fill_round(vb, 4.0f, with_alpha(cv.theme().surface_lowest, 0.88f));
         }
 
         // Pass 4: all icons and text (zero allocations per frame once page row is cached)
+        const float pulse = 0.45f + (0.55f * (0.5f + (0.5f * std::sin(loading_phase_ * 5.2359877f))));
         for (const int i : vis_rows_) {
             const RowItem* item = row_at(i);
             if (!item) continue;
             const CaptureEntry& e = item->entry;
             const RowCache& rc = item->cache;
+            const bool pending = is_pending_id(e.id);
             const bool sel = selection_.contains(e.id);
             const D2D1_RECT_F rr = row_rect_at(i);
             const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
-            if (!sh_.thumbs.get(static_cast<uint64_t>(e.id))) {
+            const bool has_thumb = pending
+                ? pending_bmps_.contains(e.id)
+                : (sh_.thumbs.get(static_cast<uint64_t>(e.id)) != nullptr);
+            if (!has_thumb) {
                 cv.icon(e.kind == CaptureKind::Video ? glyph::video : glyph::photo, tr, cv.theme().outline, Font::Icon);
             }
-            if (!rc.format.empty()) {
+            if (pending) {
+                const float bw = std::max(52.0f, cv.measure(L"SAVING", Font::Label) + 16.0f);
+                const D2D1_RECT_F vb = rect(tr.right - bw - 3.0f, tr.bottom - 18.0f, bw, 15.0f);
+                cv.fill_circle({.x = vb.left + 6.5f, .y = vb.top + 7.5f}, 2.4f, with_alpha(cv.theme().primary, pulse));
+                cv.text(L"SAVING", rect(vb.left + 11.0f, vb.top, width(vb) - 13.0f, height(vb)),
+                        Font::Label, cv.theme().primary, Align::Center);
+            } else if (!rc.format.empty()) {
                 const float bw = std::max(30.0f, cv.measure(rc.format, Font::Label) + 8.0f);
                 const D2D1_RECT_F vb = rect(tr.right - bw - 3.0f, tr.bottom - 18.0f, bw, 15.0f);
                 cv.text(rc.format, vb, Font::Label, e.kind == CaptureKind::Video ? cv.theme().amber : cv.theme().on_surface_variant, Align::Center);
@@ -1654,7 +1913,7 @@ private:
             const float tx = tr.right + 10.0f;
             const float tw = std::max(40.0f, rr.right - tx - 8.0f);
             cv.text(rc.title_line, rect(tx, rr.top + 10.0f, tw, 20.0f), Font::SmallSemi, sel ? cv.theme().on_primary_container : cv.theme().on_surface);
-            cv.text(rc.line2, rect(tx, rr.top + 32.0f, tw, 17.0f), Font::Caption, cv.theme().on_surface_variant);
+            cv.text(rc.line2, rect(tx, rr.top + 32.0f, tw, 17.0f), Font::Caption, pending ? cv.theme().primary : cv.theme().on_surface_variant);
             cv.text(rc.ts, rect(tx, rr.top + 51.0f, tw, 17.0f), Font::Caption, cv.theme().outline);
         }
         cv.pop_clip();
@@ -1695,18 +1954,31 @@ private:
         const float open_w = button_width(cv, L"Open", true, 78.0f);
         const float copy_w = button_width(cv, L"Copy", true, 78.0f);
 
+        const bool has_saved = selected_has_saved_entries();
         Flow foot_actions{6.0f, 6.0f};
         foot_actions.add(copy_w, 32.0f, [&](D2D1_RECT_F r) {
             draw_button(cv, hover_.alpha(IdActCopy), r, glyph::copy, L"Copy", IdActCopy, 0, 1);
         });
         foot_actions.add(open_w, 32.0f, [&](D2D1_RECT_F r) {
-            draw_button(cv, hover_.alpha(IdActOpen), r, glyph::open, L"Open", IdActOpen, 0, 0);
+            if (has_saved) {
+                draw_button(cv, hover_.alpha(IdActOpen), r, glyph::open, L"Open", IdActOpen, 0, 0);
+            } else {
+                draw_disabled_button(cv, r, glyph::open, L"Open", IdActOpen);
+            }
         });
         foot_actions.add(exp_w, 32.0f, [&](D2D1_RECT_F r) {
-            draw_button(cv, hover_.alpha(IdActExplorer), r, glyph::folder, L"Folder", IdActExplorer, 0, 3);
+            if (has_saved) {
+                draw_button(cv, hover_.alpha(IdActExplorer), r, glyph::folder, L"Folder", IdActExplorer, 0, 3);
+            } else {
+                draw_disabled_button(cv, r, glyph::folder, L"Folder", IdActExplorer);
+            }
         });
         foot_actions.add(del_w, 32.0f, [&](D2D1_RECT_F r) {
-            draw_button(cv, hover_.alpha(IdActDelete), r, glyph::del, del_lbl, IdActDelete, 0, 2);
+            if (has_saved) {
+                draw_button(cv, hover_.alpha(IdActDelete), r, glyph::del, del_lbl, IdActDelete, 0, 2);
+            } else {
+                draw_disabled_button(cv, r, glyph::del, del_lbl, IdActDelete);
+            }
         });
 
         const float foot_inner_w = std::max(40.0f, width(area) - 36.0f - 22.0f);
@@ -1774,11 +2046,17 @@ private:
             }
         } else {
             video_bar_rect_ = {};
-            const auto tid = static_cast<uint64_t>(e->id);
-            ID2D1Bitmap1* bmp = sh_.previews.get(tid);
-            if (!bmp) {
-                if (focused_row_) sh_.previews.request(tid, focused_row_->cache.wpath, 2048);
-                bmp = sh_.thumbs.get(tid);
+            const bool pending = is_pending_id(e->id);
+            ID2D1Bitmap1* bmp = nullptr;
+            if (pending) {
+                bmp = pending_bitmap_for(e->id);
+            } else {
+                const auto tid = static_cast<uint64_t>(e->id);
+                bmp = sh_.previews.get(tid);
+                if (!bmp) {
+                    if (focused_row_) sh_.previews.request(tid, focused_row_->cache.wpath, 2048);
+                    bmp = sh_.thumbs.get(tid);
+                }
             }
             if (bmp) {
                 const D2D1_SIZE_F bsz = bmp->GetSize();
@@ -1800,8 +2078,18 @@ private:
                     cv.fill_bitmap_round(bmp, media_box, 8.0f, ThumbFit::Contain);
                 }
             } else {
-                const bool missing = sh_.previews.failed(tid);
-                cv.text(missing ? L"Image file not found on disk" : L"Loading preview…", media_box, Font::Body, cv.theme().outline, Align::Center);
+                const bool missing = !pending && sh_.previews.failed(static_cast<uint64_t>(e->id));
+                cv.text(missing ? L"Image file not found on disk" : (pending ? L"Saving capture…" : L"Loading preview…"),
+                        media_box, Font::Body, cv.theme().outline, Align::Center);
+            }
+            if (pending) {
+                const float pulse = 0.45f + (0.55f * (0.5f + (0.5f * std::sin(loading_phase_ * 5.2359877f))));
+                const D2D1_RECT_F pill = rect(stage.left + 10.0f, stage.top + 10.0f, 130.0f, 26.0f);
+                cv.fill_round(pill, 13.0f, with_alpha(cv.theme().surface_lowest, 0.90f));
+                cv.stroke_round(pill, 13.0f, with_alpha(cv.theme().primary, 0.55f), 1.0f);
+                cv.fill_circle({.x = pill.left + 13.0f, .y = pill.top + 13.0f}, 3.5f, with_alpha(cv.theme().primary, pulse));
+                cv.text(L"Saving capture…", rect(pill.left + 22.0f, pill.top, width(pill) - 28.0f, height(pill)),
+                        Font::SmallSemi, cv.theme().primary);
             }
             cv.hit(stage, IdPreviewArea);
             if (preview_is_zoomed()) {
@@ -1876,7 +2164,9 @@ private:
             if (e->width > 0 && e->height > 0) {
                 append_to(sub, L"  •  ", to_fixed_wstr<16>(e->width), L"×", to_fixed_wstr<16>(e->height));
             }
-            if (e->size_bytes > 0) {
+            if (is_pending_id(e->id)) {
+                append_to(sub, L"  •  Saving…");
+            } else if (e->size_bytes > 0) {
                 append_to(sub, L"  •  ", format_size(e->size_bytes));
             }
             if (!sel_rc.ts.empty()) {
@@ -1895,6 +2185,7 @@ private:
 
     void open_entry(int idx) {
         if (const RowItem* item = row_at(idx)) {
+            if (is_pending_id(item->entry.id)) return;
             (void)open_file(item->cache.wpath);
         }
     }
@@ -1902,20 +2193,32 @@ private:
     void open_selected_entries() {
         const auto items = collect_selected_entries();
         constexpr size_t MAX_OPEN = 8;
-        for (size_t i = 0; i < items.size() && i < MAX_OPEN; ++i) {
-            (void)open_file(to_wide(items[i].path));
+        size_t opened = 0;
+        for (const auto& item : items) {
+            if (is_pending_id(item.id)) continue;
+            if (opened >= MAX_OPEN) break;
+            (void)open_file(to_wide(item.path));
+            ++opened;
         }
     }
 
     void copy_selected_entries() {
         const auto items = collect_selected_entries();
         if (items.empty()) return;
+        if (items.size() == 1 && is_pending_id(items[0].id)) {
+            if (const PendingCapture* p = sh_.find_pending_by_entry_id(items[0].id)) {
+                (void)copy_live_capture_to_clipboard(p->raster, p->state);
+            }
+            return;
+        }
         std::vector<std::wstring> paths;
         paths.reserve(items.size());
         for (const auto& item : items) {
+            if (is_pending_id(item.id)) continue;
             paths.push_back(to_wide(item.path));
         }
-        const bool single_image = (items.size() == 1 && items[0].kind == CaptureKind::Image);
+        if (paths.empty()) return;
+        const bool single_image = (paths.size() == 1 && items.size() == 1 && items[0].kind == CaptureKind::Image);
         (void)copy_captures_to_clipboard(paths, single_image);
     }
 
@@ -1925,8 +2228,10 @@ private:
         std::vector<std::wstring> paths;
         paths.reserve(items.size());
         for (const auto& item : items) {
+            if (is_pending_id(item.id)) continue;
             paths.push_back(to_wide(item.path));
         }
+        if (paths.empty()) return;
         (void)reveal_in_explorer(paths);
     }
 
@@ -1938,9 +2243,11 @@ private:
         ids.reserve(items.size());
         paths.reserve(items.size());
         for (const auto& item : items) {
+            if (is_pending_id(item.id)) continue;
             ids.push_back(item.id);
             paths.push_back(to_wide(item.path));
         }
+        if (ids.empty()) return;
         const int next_anchor = std::max(0, selection_.focus);
         delete_entries_immediate(ids, std::move(paths), next_anchor, delete_files);
     }
@@ -1986,6 +2293,8 @@ private:
         const size_t n = selection_count();
         if (n == 0) return;
         const CaptureEntry* primary = selected_entry();
+        const bool has_saved = selected_has_saved_entries();
+        const UINT file_flags = has_saved ? MF_STRING : (MF_STRING | MF_GRAYED);
 
         const wil::unique_hmenu menu{CreatePopupMenu()};
         if (n > 1) {
@@ -1995,23 +2304,23 @@ private:
             const std::wstring path_lbl = ulp::str::concat_strings(L"Copy ", cnt.view(), L" File Paths");
             const std::wstring rem_lbl = ulp::str::concat_strings(L"Remove ", cnt.view(), L" Items from History");
             const std::wstring del_lbl = ulp::str::concat_strings(L"Move ", cnt.view(), L" Files to Recycle Bin");
-            AppendMenuW(menu.get(), MF_STRING, CmdOpen, open_lbl.c_str());
-            AppendMenuW(menu.get(), MF_STRING, CmdCopy, copy_lbl.c_str());
+            AppendMenuW(menu.get(), file_flags, CmdOpen, open_lbl.c_str());
+            AppendMenuW(menu.get(), file_flags, CmdCopy, copy_lbl.c_str());
             AppendMenuW(menu.get(), MF_STRING, CmdCopyPath, path_lbl.c_str());
-            AppendMenuW(menu.get(), MF_STRING, CmdExplorer, L"Show in Explorer");
+            AppendMenuW(menu.get(), file_flags, CmdExplorer, L"Show in Explorer");
             AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu.get(), MF_STRING, CmdRemoveHistory, rem_lbl.c_str());
-            AppendMenuW(menu.get(), MF_STRING, CmdDeleteFile, del_lbl.c_str());
+            AppendMenuW(menu.get(), file_flags, CmdRemoveHistory, rem_lbl.c_str());
+            AppendMenuW(menu.get(), file_flags, CmdDeleteFile, del_lbl.c_str());
         } else {
-            AppendMenuW(menu.get(), MF_STRING, CmdOpen, L"Open in Default App");
+            AppendMenuW(menu.get(), file_flags, CmdOpen, L"Open in Default App");
             AppendMenuW(menu.get(), MF_STRING, CmdCopy, (!primary || primary->kind == CaptureKind::Image) ? L"Copy Image" : L"Copy Video File");
             AppendMenuW(menu.get(), MF_STRING, CmdCopyPath, L"Copy File Path");
-            AppendMenuW(menu.get(), MF_STRING, CmdExplorer, L"Show in Explorer");
+            AppendMenuW(menu.get(), file_flags, CmdExplorer, L"Show in Explorer");
             AppendMenuW(menu.get(), MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu.get(), MF_STRING, CmdRemoveHistory, L"Remove from History");
-            AppendMenuW(menu.get(), MF_STRING, CmdDeleteFile, L"Move to Recycle Bin");
+            AppendMenuW(menu.get(), file_flags, CmdRemoveHistory, L"Remove from History");
+            AppendMenuW(menu.get(), file_flags, CmdDeleteFile, L"Move to Recycle Bin");
         }
-        SetMenuDefaultItem(menu.get(), CmdOpen, FALSE);
+        SetMenuDefaultItem(menu.get(), has_saved ? CmdOpen : CmdCopy, FALSE);
 
         POINT pt{};
         GetCursorPos(&pt);
@@ -2052,9 +2361,9 @@ private:
             const auto items = collect_selected_entries();
             paths.reserve(items.size());
             for (const auto& item : items) {
-                paths.push_back(to_wide(item.path));
+                if (!is_pending_id(item.id)) paths.push_back(to_wide(item.path));
             }
-        } else {
+        } else if (!is_pending_id(row->entry.id)) {
             paths.push_back(row->cache.wpath);
         }
         if (paths.empty()) return;
@@ -2762,6 +3071,9 @@ private:
     uint64_t unfiltered_count_ = 0;
     int total_count_ = 0;
     std::vector<int64_t> search_ids_;
+    std::vector<RowItem> pending_rows_;
+    std::unordered_map<int64_t, wil::com_ptr<ID2D1Bitmap1>> pending_bmps_;
+    float loading_phase_ = 0.0f;
     mutable std::vector<CachedPage> page_cache_;
     mutable uint64_t page_clock_ = 0;
     std::optional<RowItem> focused_row_;

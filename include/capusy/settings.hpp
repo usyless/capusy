@@ -196,8 +196,13 @@ inline bool save_settings(const Settings& s) {
     return save_json_file(settings_path(), s);
 }
 
+/// Pure path resolution without touching the filesystem (safe to call on the UI thread).
+[[nodiscard]] inline fs::path resolve_save_dir_path(const Settings& s) {
+    return s.save_dir.empty() ? default_captures_dir_path() : fs::path{to_wide(s.save_dir)};
+}
+
 inline fs::path resolve_save_dir(const Settings& s) {
-    fs::path d = s.save_dir.empty() ? default_captures_dir() : fs::path{to_wide(s.save_dir)};
+    fs::path d = resolve_save_dir_path(s);
     std::error_code ec;
     fs::create_directories(d, ec);
     return d;

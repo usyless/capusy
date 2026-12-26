@@ -2,9 +2,16 @@
 
 #include "string_helpers.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
+#include <span>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace capusy {
 
@@ -212,5 +219,80 @@ struct CaptureDateTime {
     renamed.append(std::wstring_view{fname}.substr(kDefaultPrefix.size() - 1));
     return path.parent_path() / renamed;
 }
+
+/// Thread-safe handoff state shared between the UI/clipboard IDataObject, the in-memory encoder worker,
+/// and the disk writer worker. Unblocks each consumer as early as its prerequisite finishes:
+///   - CF_DIB:   immediate (from the immutable in-memory Raster)
+///   - PNG:      ready as soon as in-memory encoding finishes (zero disk I/O wait)
+///   - CF_HDROP: ready as soon as the disk write finishes (zero SQLite wait)
+struct CapturePipelineState {
+    std::wstring path;
+    bool has_png_format = false;
+
+    void publish_encoded(std::vector<uint8_t> bytes, bool ok) {
+        {
+            const std::scoped_lock lk{mx_};
+            encoded_bytes_ = std::move(bytes);
+            encode_ok_ = ok && !encoded_bytes_.empty();
+            encode_done_ = true;
+            if (!encode_ok_) {
+                disk_ok_ = false;
+                disk_done_ = true;
+            }
+        }
+        cv_.notify_all();
+    }
+
+    void publish_saved(bool ok) {
+        {
+            const std::scoped_lock lk{mx_};
+            disk_ok_ = ok;
+            disk_done_ = true;
+            if (!has_png_format) {
+                std::vector<uint8_t>{}.swap(encoded_bytes_);
+            }
+        }
+        cv_.notify_all();
+    }
+
+    /// Waits up to `timeout_ms` for in-memory encoding to finish and returns the immutable encoded bytes
+    /// (empty span if encoding failed or timed out).
+    [[nodiscard]] std::span<const uint8_t> wait_encoded(uint32_t timeout_ms = 5000u) const {
+        std::unique_lock lk{mx_};
+        if (!encode_done_) {
+            (void)cv_.wait_for(lk, std::chrono::milliseconds{timeout_ms}, [&] { return encode_done_; });
+        }
+        if (!encode_done_ || !encode_ok_) return {};
+        return encoded_bytes_;
+    }
+
+    /// Waits up to `timeout_ms` for the encoded file to finish flushing to disk.
+    [[nodiscard]] bool wait_saved(uint32_t timeout_ms = 8000u) const {
+        std::unique_lock lk{mx_};
+        if (!disk_done_) {
+            (void)cv_.wait_for(lk, std::chrono::milliseconds{timeout_ms}, [&] { return disk_done_; });
+        }
+        return disk_done_ && disk_ok_;
+    }
+
+    [[nodiscard]] bool is_encoded() const noexcept {
+        const std::scoped_lock lk{mx_};
+        return encode_done_;
+    }
+
+    [[nodiscard]] bool is_saved() const noexcept {
+        const std::scoped_lock lk{mx_};
+        return disk_done_;
+    }
+
+private:
+    mutable std::mutex mx_;
+    mutable std::condition_variable cv_;
+    std::vector<uint8_t> encoded_bytes_;
+    bool encode_done_ = false;
+    bool encode_ok_ = false;
+    bool disk_done_ = false;
+    bool disk_ok_ = false;
+};
 
 } // namespace capusy

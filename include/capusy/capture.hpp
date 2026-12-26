@@ -422,22 +422,23 @@ inline fs::path make_capture_path(const fs::path& dir, std::wstring_view ext, bo
     return make_capture_path_for_time(dir, ext, dt, n, split_by_month, prefix);
 }
 
-/// Encodes a 32bpp BGRA raster to the chosen WIC container format (PNG, JPEG, BMP, TIFF),
-/// applying JPEG quality (10..100) when applicable and optionally returning file size in bytes.
-inline bool save_raster_image(const ui::Raster& raster, const fs::path& path, ImageFormat format = ImageFormat::Png,
-                              int quality = 90, uint64_t* out_size = nullptr, IWICImagingFactory* shared_wic = nullptr) {
+/// Encodes a 32bpp BGRA raster into an in-memory byte buffer via WIC (PNG, JPEG, BMP, TIFF),
+/// without touching the filesystem. Uses fast `WICPngFilterSub` for PNG to keep CPU time low
+/// on multi-megapixel captures while preserving strong desktop compression.
+[[nodiscard]] inline std::optional<std::vector<uint8_t>> encode_raster_image(
+    const ui::Raster& raster, ImageFormat format = ImageFormat::Png,
+    int quality = 90, IWICImagingFactory* shared_wic = nullptr) {
     if (raster.w == 0 || raster.h == 0 || raster.pixels.size() < static_cast<size_t>(raster.w) * raster.h * 4u) {
-        return false;
+        return std::nullopt;
     }
     wil::com_ptr<IWICImagingFactory> owned_wic;
     IWICImagingFactory* wic = shared_wic;
     if (!wic) {
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&owned_wic)))) return false;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&owned_wic)))) {
+            return std::nullopt;
+        }
         wic = owned_wic.get();
     }
-
-    std::error_code ec;
-    if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
 
     GUID container = GUID_ContainerFormatPng;
     switch (format) {
@@ -447,16 +448,29 @@ inline bool save_raster_image(const ui::Raster& raster, const fs::path& path, Im
         case ImageFormat::Tiff: container = GUID_ContainerFormatTiff; break;
     }
 
+    wil::com_ptr<IStream> mem_stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem_stream)) || !mem_stream) return std::nullopt;
+
     wil::com_ptr<IWICStream> stream;
-    if (FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
+    if (FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromIStream(mem_stream.get()))) return std::nullopt;
     wil::com_ptr<IWICBitmapEncoder> enc;
-    if (FAILED(wic->CreateEncoder(container, nullptr, &enc)) || FAILED(enc->Initialize(stream.get(), WICBitmapEncoderNoCache))) return false;
+    if (FAILED(wic->CreateEncoder(container, nullptr, &enc)) || FAILED(enc->Initialize(stream.get(), WICBitmapEncoderNoCache))) {
+        return std::nullopt;
+    }
 
     wil::com_ptr<IWICBitmapFrameEncode> frame;
     wil::com_ptr<IPropertyBag2> props;
-    if (FAILED(enc->CreateNewFrame(&frame, &props))) return false;
+    if (FAILED(enc->CreateNewFrame(&frame, &props))) return std::nullopt;
 
-    if (format == ImageFormat::Jpeg && props) {
+    if (format == ImageFormat::Png && props) {
+        PROPBAG2 opt{};
+        opt.pstrName = const_cast<LPOLESTR>(L"FilterOption");
+        VARIANT var{};
+        VariantInit(&var);
+        var.vt = VT_UI1;
+        var.bVal = WICPngFilterSub;
+        (void)props->Write(1, &opt, &var);
+    } else if (format == ImageFormat::Jpeg && props) {
         const float q = std::clamp(static_cast<float>(quality) / 100.0f, 0.1f, 1.0f);
         PROPBAG2 opt{};
         opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
@@ -477,41 +491,73 @@ inline bool save_raster_image(const ui::Raster& raster, const fs::path& path, Im
         }
     }
 
-    if (FAILED(frame->Initialize(props.get()))) return false;
-    if (FAILED(frame->SetSize(raster.w, raster.h))) return false;
+    if (FAILED(frame->Initialize(props.get()))) return std::nullopt;
+    if (FAILED(frame->SetSize(raster.w, raster.h))) return std::nullopt;
 
     const WICPixelFormatGUID desired = (format == ImageFormat::Jpeg) ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
     WICPixelFormatGUID negotiated = desired;
-    if (FAILED(frame->SetPixelFormat(&negotiated))) return false;
+    if (FAILED(frame->SetPixelFormat(&negotiated))) return std::nullopt;
 
     const UINT stride = raster.w * 4u;
     const UINT buf_size = static_cast<UINT>(static_cast<size_t>(stride) * raster.h);
 
     if (negotiated == GUID_WICPixelFormat32bppBGRA) {
         // Direct zero-copy write for 32bpp BGRA encoders (PNG, BMP, TIFF).
-        if (FAILED(frame->WritePixels(raster.h, stride, buf_size, const_cast<BYTE*>(raster.pixels.data())))) return false;
+        if (FAILED(frame->WritePixels(raster.h, stride, buf_size, const_cast<BYTE*>(raster.pixels.data())))) {
+            return std::nullopt;
+        }
     } else {
         // Convert on-the-fly from 32bpp BGRA to the encoder's negotiated format (e.g., 24bpp BGR for JPEG).
         wil::com_ptr<IWICBitmap> src_bmp;
         if (FAILED(wic->CreateBitmapFromMemory(raster.w, raster.h, GUID_WICPixelFormat32bppBGRA, stride, buf_size,
                                                const_cast<BYTE*>(raster.pixels.data()), &src_bmp))) {
-            return false;
+            return std::nullopt;
         }
         wil::com_ptr<IWICFormatConverter> conv;
         if (FAILED(wic->CreateFormatConverter(&conv)) ||
             FAILED(conv->Initialize(src_bmp.get(), negotiated, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-            return false;
+            return std::nullopt;
         }
-        if (FAILED(frame->WriteSource(conv.get(), nullptr))) return false;
+        if (FAILED(frame->WriteSource(conv.get(), nullptr))) return std::nullopt;
     }
 
-    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return false;
+    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return std::nullopt;
+    frame.reset();
+    enc.reset();
     stream.reset();
 
-    if (out_size) {
-        *out_size = fs::file_size(path, ec);
-        if (ec) *out_size = 0;
-    }
+    STATSTG stat{};
+    if (FAILED(mem_stream->Stat(&stat, STATFLAG_NONAME))) return std::nullopt;
+    const uint64_t byte_count = stat.cbSize.QuadPart;
+    if (byte_count == 0 || byte_count > (512ull << 20u)) return std::nullopt;
+
+    HGLOBAL hglobal = nullptr;
+    if (FAILED(GetHGlobalFromStream(mem_stream.get(), &hglobal)) || !hglobal) return std::nullopt;
+    const void* ptr = GlobalLock(hglobal);
+    if (!ptr) return std::nullopt;
+    const auto unlock = wil::scope_exit([hglobal] { GlobalUnlock(hglobal); });
+
+    std::vector<uint8_t> out(static_cast<size_t>(byte_count));
+    std::memcpy(out.data(), ptr, out.size());
+    return out;
+}
+
+/// Writes an already-encoded image byte buffer directly to `path`, creating parent directories as needed.
+[[nodiscard]] inline bool write_encoded_image_file(const fs::path& path, std::span<const uint8_t> bytes) {
+    if (bytes.empty()) return false;
+    std::error_code ec;
+    if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
+    const std::string_view sv{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    return usylibpp::windows::fs::write_file_bytes(path.c_str(), sv);
+}
+
+/// Encodes a 32bpp BGRA raster in memory and writes it to `path`, optionally returning file size in bytes.
+inline bool save_raster_image(const ui::Raster& raster, const fs::path& path, ImageFormat format = ImageFormat::Png,
+                              int quality = 90, uint64_t* out_size = nullptr, IWICImagingFactory* shared_wic = nullptr) {
+    auto encoded = encode_raster_image(raster, format, quality, shared_wic);
+    if (!encoded) return false;
+    if (!write_encoded_image_file(path, *encoded)) return false;
+    if (out_size) *out_size = static_cast<uint64_t>(encoded->size());
     return true;
 }
 

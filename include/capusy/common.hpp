@@ -329,9 +329,16 @@ inline WindowInfo foreground_window_info() {
     return query_window_info(fg);
 }
 
+inline const fs::path& default_captures_dir_path() {
+    static const fs::path p = [] {
+        const std::wstring pics = known_folder(FOLDERID_Pictures);
+        return pics.empty() ? (data_dir() / L"captures") : (fs::path{pics} / L"capusy");
+    }();
+    return p;
+}
+
 inline fs::path default_captures_dir() {
-    const std::wstring pics = known_folder(FOLDERID_Pictures);
-    fs::path d = pics.empty() ? (data_dir() / L"captures") : (fs::path{pics} / L"capusy");
+    const fs::path& d = default_captures_dir_path();
     std::error_code ec;
     fs::create_directories(d, ec);
     return d;

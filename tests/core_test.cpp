@@ -19,6 +19,7 @@
 
 #include <array>
 #include <filesystem>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -1202,12 +1203,58 @@ static void test_cli_parsing() {
     CHECK(format_cli_version(L"0.1.7") == L"capusy v0.1.7\n");
 }
 
+static void test_capture_pipeline_state() {
+    using namespace capusy;
+    // 1. Concurrent encode -> disk handoff with PNG retained in memory
+    {
+        CapturePipelineState st;
+        st.path = L"C:\\captures\\shot.png";
+        st.has_png_format = true;
+        CHECK(!st.is_encoded());
+        CHECK(!st.is_saved());
+        CHECK(st.wait_encoded(0u).empty());
+        CHECK(!st.wait_saved(0u));
+
+        std::jthread worker([&] {
+            st.publish_encoded({0x89, 0x50, 0x4E, 0x47}, true);
+            st.publish_saved(true);
+        });
+        const auto bytes = st.wait_encoded(2000u);
+        CHECK(bytes.size() == 4u && bytes[0] == 0x89 && bytes[1] == 0x50);
+        CHECK(st.wait_saved(2000u));
+        CHECK(st.is_encoded() && st.is_saved());
+        // PNG bytes remain available after disk save for late clipboard pastes
+        CHECK(st.wait_encoded(0u).size() == 4u);
+    }
+    // 2. Non-PNG format releases encoded buffer once saved to disk
+    {
+        CapturePipelineState st;
+        st.path = L"C:\\captures\\shot.jpg";
+        st.has_png_format = false;
+        st.publish_encoded({0xFF, 0xD8, 0xFF}, true);
+        CHECK(st.wait_encoded(0u).size() == 3u);
+        st.publish_saved(true);
+        CHECK(st.wait_saved(0u));
+        CHECK(st.wait_encoded(0u).empty());
+    }
+    // 3. Encode failure automatically unblocks disk wait as failed
+    {
+        CapturePipelineState st;
+        st.has_png_format = true;
+        st.publish_encoded({}, false);
+        CHECK(st.is_encoded() && st.is_saved());
+        CHECK(st.wait_encoded(0u).empty());
+        CHECK(!st.wait_saved(0u));
+    }
+}
+
 int main() {
     test_startup_logic();
     test_hotkey_collisions();
     test_history_store();
     test_history_selection();
     test_capture_paths_and_formats();
+    test_capture_pipeline_state();
     test_history_search();
     test_update_logic();
     test_ui_primitives();
