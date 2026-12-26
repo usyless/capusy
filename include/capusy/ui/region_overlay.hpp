@@ -47,6 +47,11 @@ struct Annotation {
     D2D1_COLOR_F color = hex(0xff5c5c);
     float thickness = 4.0f; // physical pixels
     std::vector<D2D1_POINT_2F> points; // freehand points (Pen / Highlighter) or {start, end} (shapes)
+
+    // Cached device-independent geometry in virtual-pixel coordinates for Pen / Highlighter strokes.
+    mutable wil::com_ptr<ID2D1PathGeometry> cached_path;
+    mutable size_t cached_path_points = 0;
+    mutable ID2D1Factory* cached_factory = nullptr;
 };
 
 /// Computes the conservative local DIP bounding box of `a` (inflated for stroke width, highlighter width, and arrowheads).
@@ -131,35 +136,51 @@ inline void render_annotation(ID2D1DeviceContext6* dc, ID2D1Factory* factory, ID
                 dc->FillEllipse(D2D1::Ellipse(p, stroke_w * 0.5f, stroke_w * 0.5f), brush);
                 break;
             }
-            // Build a single unified PathGeometry (with quadratic midpoint smoothing) so Direct2D
-            // widens and composites the whole stroke once — eliminating overlapping-circle beads
-            // on translucent highlighter strokes and jagged polyline corners.
+            // Cache a unified PathGeometry in virtual-pixel coordinates (with quadratic midpoint smoothing)
+            // so Direct2D widens and composites the whole stroke once without rebuilding geometry every repaint.
             wil::com_ptr<ID2D1Factory> fallback_factory;
             ID2D1Factory* fac = factory;
             if (!fac) {
                 dc->GetFactory(&fallback_factory);
                 fac = fallback_factory.get();
             }
-            wil::com_ptr<ID2D1PathGeometry> path;
-            wil::com_ptr<ID2D1GeometrySink> sink;
-            if (fac && SUCCEEDED(fac->CreatePathGeometry(&path)) && path && SUCCEEDED(path->Open(&sink)) && sink) {
-                sink->BeginFigure(to_local(a.points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-                if (a.points.size() == 2) {
-                    sink->AddLine(to_local(a.points[1]));
-                } else {
-                    for (size_t i = 1; i + 1 < a.points.size(); ++i) {
-                        const D2D1_POINT_2F cur = to_local(a.points[i]);
-                        const D2D1_POINT_2F next = to_local(a.points[i + 1]);
-                        const D2D1_POINT_2F mid{.x = (cur.x + next.x) * 0.5f, .y = (cur.y + next.y) * 0.5f};
-                        sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(cur, mid));
+            if (fac && (!a.cached_path || a.cached_path_points != a.points.size() || a.cached_factory != fac)) {
+                a.cached_path.reset();
+                a.cached_path_points = 0;
+                a.cached_factory = nullptr;
+                wil::com_ptr<ID2D1PathGeometry> path;
+                wil::com_ptr<ID2D1GeometrySink> sink;
+                if (SUCCEEDED(fac->CreatePathGeometry(&path)) && path && SUCCEEDED(path->Open(&sink)) && sink) {
+                    sink->BeginFigure(a.points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    if (a.points.size() == 2) {
+                        sink->AddLine(a.points[1]);
+                    } else {
+                        for (size_t i = 1; i + 1 < a.points.size(); ++i) {
+                            const D2D1_POINT_2F cur = a.points[i];
+                            const D2D1_POINT_2F next = a.points[i + 1];
+                            const D2D1_POINT_2F mid{.x = (cur.x + next.x) * 0.5f, .y = (cur.y + next.y) * 0.5f};
+                            sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(cur, mid));
+                        }
+                        sink->AddLine(a.points.back());
                     }
-                    sink->AddLine(to_local(a.points.back()));
+                    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    if (SUCCEEDED(sink->Close())) {
+                        a.cached_path = std::move(path);
+                        a.cached_path_points = a.points.size();
+                        a.cached_factory = fac;
+                    }
                 }
-                sink->EndFigure(D2D1_FIGURE_END_OPEN);
-                if (SUCCEEDED(sink->Close())) {
-                    dc->DrawGeometry(path.get(), brush, stroke_w, round_stroke);
-                    break;
-                }
+            }
+            if (a.cached_path) {
+                const float eff_scale = scale > 0.0f ? scale : 1.0f;
+                D2D1_MATRIX_3X2_F prev_tx{};
+                dc->GetTransform(&prev_tx);
+                const D2D1_MATRIX_3X2_F map_tx =
+                    D2D1::Matrix3x2F::Translation(-offset_x, -offset_y) * D2D1::Matrix3x2F::Scale(inv_s, inv_s);
+                dc->SetTransform(map_tx * prev_tx);
+                dc->DrawGeometry(a.cached_path.get(), brush, stroke_w * eff_scale, round_stroke);
+                dc->SetTransform(prev_tx);
+                break;
             }
             for (size_t i = 1; i < a.points.size(); ++i) {
                 dc->DrawLine(to_local(a.points[i - 1]), to_local(a.points[i]), brush, stroke_w, round_stroke);
@@ -402,6 +423,7 @@ public:
         hover_snap_ = (need_snaps && is_snap_active()) ? hit_snap_rect(snaps_, cur) : std::nullopt;
 
         // 2. Create one native-DPI overlay HWND per physical monitor!
+        const auto active_refreshes = query_active_display_refresh_periods();
         HWND primary_or_cursor_hwnd = nullptr;
         monitors_.reserve(cap_monitors.size());
         for (size_t mi_idx = 0; mi_idx < cap_monitors.size(); ++mi_idx) {
@@ -415,7 +437,7 @@ public:
             mw_ptr->index = monitors_.size();
             mw_ptr->info = mi;
             mw_ptr->refresh_hz = usylibpp::ui::monitor_refresh_hz(mi.hmon);
-            mw_ptr->refresh_period_qpc = query_monitor_refresh_period_qpc(mi.hmon, mw_ptr->refresh_hz);
+            mw_ptr->refresh_period_qpc = resolve_monitor_refresh_period_qpc(mi.hmon, mw_ptr->refresh_hz, active_refreshes);
 
             // Frozen-frame overlays are 100% opaque, so use an opaque HWND flip swapchain
             // (`CreateSwapChainForHwnd` + `DXGI_ALPHA_MODE_IGNORE`) to let Windows promote them to
@@ -911,14 +933,13 @@ private:
         return c.QuadPart;
     }
 
-    [[nodiscard]] static int64_t query_monitor_refresh_period_qpc(HMONITOR hmon, uint32_t fallback_hz) noexcept {
-        const int64_t freq = qpc_freq();
-        const int64_t fallback = std::max<int64_t>(1, freq / std::max(fallback_hz, 30u));
-        if (!hmon) return fallback;
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        if (!GetMonitorInfoW(hmon, &mi)) return fallback;
+    struct ActiveDisplayRefresh {
+        std::array<wchar_t, CCHDEVICENAME> device_name{};
+        int64_t period_qpc = 0;
+    };
 
+    [[nodiscard]] static std::vector<ActiveDisplayRefresh> query_active_display_refresh_periods() noexcept {
+        std::vector<ActiveDisplayRefresh> result;
         std::vector<DISPLAYCONFIG_PATH_INFO> paths;
         std::vector<DISPLAYCONFIG_MODE_INFO> modes;
         UINT32 num_paths = 0;
@@ -926,20 +947,31 @@ private:
         LONG rc = ERROR_INSUFFICIENT_BUFFER;
         for (int attempt = 0; attempt < 3 && rc == ERROR_INSUFFICIENT_BUFFER; ++attempt) {
             rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &num_paths, &num_modes);
-            if (rc != ERROR_SUCCESS || num_paths == 0) return fallback;
+            if (rc != ERROR_SUCCESS || num_paths == 0) return result;
             try {
                 paths.resize(num_paths);
                 modes.resize(num_modes);
             } catch (...) {
-                return fallback;
+                return result;
             }
             rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &num_paths, paths.data(), &num_modes, modes.data(), nullptr);
         }
-        if (rc != ERROR_SUCCESS) return fallback;
+        if (rc != ERROR_SUCCESS) return result;
 
+        const int64_t freq = qpc_freq();
         const size_t path_count = std::min<size_t>(paths.size(), num_paths);
+        try {
+            result.reserve(path_count);
+        } catch (...) {
+            return result;
+        }
         for (size_t i = 0; i < path_count; ++i) {
             const DISPLAYCONFIG_PATH_INFO& path = paths[i];
+            const DISPLAYCONFIG_RATIONAL& rr = path.targetInfo.refreshRate;
+            if (rr.Numerator == 0 || rr.Denominator == 0) continue;
+            const double hz = static_cast<double>(rr.Numerator) / static_cast<double>(rr.Denominator);
+            if (hz < 30.0 || hz > 1000.0) continue;
+
             DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{
                 .header = {
                     .type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -949,16 +981,34 @@ private:
                 },
             };
             if (DisplayConfigGetDeviceInfo(&src_name.header) != ERROR_SUCCESS) continue;
-            if (_wcsicmp(src_name.viewGdiDeviceName, mi.szDevice) != 0) continue;
 
-            const DISPLAYCONFIG_RATIONAL& rr = path.targetInfo.refreshRate;
-            if (rr.Numerator > 0 && rr.Denominator > 0) {
-                const double hz = static_cast<double>(rr.Numerator) / static_cast<double>(rr.Denominator);
-                if (hz >= 30.0 && hz <= 1000.0) {
-                    return std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(freq) / hz)));
-                }
+            ActiveDisplayRefresh entry{};
+            static_assert(sizeof(entry.device_name) == sizeof(src_name.viewGdiDeviceName));
+            std::memcpy(entry.device_name.data(), src_name.viewGdiDeviceName, sizeof(entry.device_name));
+            entry.device_name.back() = L'\0';
+            entry.period_qpc = std::max<int64_t>(1, static_cast<int64_t>(std::llround(static_cast<double>(freq) / hz)));
+            try {
+                result.push_back(entry);
+            } catch (...) {
+                return result;
             }
-            break;
+        }
+        return result;
+    }
+
+    [[nodiscard]] static int64_t resolve_monitor_refresh_period_qpc(
+        HMONITOR hmon, uint32_t fallback_hz, std::span<const ActiveDisplayRefresh> active_refreshes) noexcept {
+        const int64_t freq = qpc_freq();
+        const int64_t fallback = std::max<int64_t>(1, freq / std::max(fallback_hz, 30u));
+        if (!hmon || active_refreshes.empty()) return fallback;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hmon, &mi)) return fallback;
+
+        for (const ActiveDisplayRefresh& entry : active_refreshes) {
+            if (_wcsicmp(entry.device_name.data(), mi.szDevice) == 0) {
+                return entry.period_qpc;
+            }
         }
         return fallback;
     }
@@ -3225,9 +3275,10 @@ private:
                 return;
             }
         }
+        const auto active_refreshes = query_active_display_refresh_periods();
         for (const auto& m : monitors_) {
             m->refresh_hz = usylibpp::ui::monitor_refresh_hz(m->info.hmon);
-            m->refresh_period_qpc = query_monitor_refresh_period_qpc(m->info.hmon, m->refresh_hz);
+            m->refresh_period_qpc = resolve_monitor_refresh_period_qpc(m->info.hmon, m->refresh_hz, active_refreshes);
         }
         pacer_next_qpc_ = 0;
     }

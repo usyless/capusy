@@ -396,7 +396,14 @@ private:
         std::wstring format;
         std::wstring title_line;
         std::wstring line2;
+        std::wstring footer_title;
+        std::wstring footer_sub;
         FixedWString<64> ts;
+    };
+
+    struct PendingBitmaps {
+        wil::com_ptr<ID2D1Bitmap1> thumb;
+        wil::com_ptr<ID2D1Bitmap1> preview;
     };
 
     struct RowItem {
@@ -518,25 +525,20 @@ private:
         }
     }
 
-    [[nodiscard]] ID2D1Bitmap1* pending_bitmap_for(int64_t pending_id) {
-        if (!is_pending_id(pending_id) || !target_.ready()) return nullptr;
-        if (const auto it = pending_bmps_.find(pending_id); it != pending_bmps_.end()) {
-            return it->second.get();
-        }
-        const PendingCapture* p = sh_.find_pending_by_entry_id(pending_id);
-        if (!p || !p->raster || p->raster->w == 0 || p->raster->h == 0) return nullptr;
-        const Raster& r = *p->raster;
-        if (r.pixels.size() < static_cast<size_t>(r.w) * r.h * 4u) return nullptr;
+    [[nodiscard]] bool has_pending_thumb(int64_t pending_id) const noexcept {
+        const auto it = pending_bmps_.find(pending_id);
+        return it != pending_bmps_.end() && (it->second.thumb != nullptr || it->second.preview != nullptr);
+    }
 
+    [[nodiscard]] wil::com_ptr<ID2D1Bitmap1> build_pending_bitmap(const Raster& r, uint32_t max_side) {
         wil::com_ptr<ID2D1Bitmap1> bmp;
         const auto props = D2D1::BitmapProperties1(
             D2D1_BITMAP_OPTIONS_NONE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-        constexpr uint32_t MAX_SIDE = 2048u;
-        if (r.w <= MAX_SIDE && r.h <= MAX_SIDE) {
+        if (r.w <= max_side && r.h <= max_side) {
             (void)target_.dc()->CreateBitmap(D2D1::SizeU(r.w, r.h), r.pixels.data(), r.w * 4u, &props, &bmp);
         } else {
-            const auto [sw, sh_px] = fit_scaled_size(r.w, r.h, MAX_SIDE);
+            const auto [sw, sh_px] = fit_scaled_size(r.w, r.h, max_side);
             pending_scale_scratch_.resize(static_cast<size_t>(sw) * sh_px * 4u);
             for (uint32_t yy = 0; yy < sh_px; ++yy) {
                 const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * r.h) / sh_px);
@@ -549,9 +551,41 @@ private:
             }
             (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), pending_scale_scratch_.data(), sw * 4u, &props, &bmp);
         }
+        return bmp;
+    }
+
+    [[nodiscard]] ID2D1Bitmap1* pending_bitmap_for(int64_t pending_id, bool full_preview) {
+        if (!is_pending_id(pending_id) || !target_.ready()) return nullptr;
+        ID2D1Bitmap1* existing_thumb = nullptr;
+        if (const auto it = pending_bmps_.find(pending_id); it != pending_bmps_.end()) {
+            if (full_preview) {
+                if (it->second.preview) return it->second.preview.get();
+                existing_thumb = it->second.thumb.get();
+            } else {
+                if (it->second.thumb) return it->second.thumb.get();
+            }
+        }
+        const PendingCapture* p = sh_.find_pending_by_entry_id(pending_id);
+        if (!p || !p->raster || p->raster->w == 0 || p->raster->h == 0) return nullptr;
+        const Raster& r = *p->raster;
+        if (r.pixels.size() < static_cast<size_t>(r.w) * r.h * 4u) return nullptr;
+
+        constexpr uint32_t THUMB_MAX_SIDE = 160u;
+        constexpr uint32_t PREVIEW_MAX_SIDE = 2048u;
+        if (full_preview && existing_thumb && r.w <= THUMB_MAX_SIDE && r.h <= THUMB_MAX_SIDE) {
+            return existing_thumb;
+        }
+
+        const uint32_t max_side = full_preview ? PREVIEW_MAX_SIDE : THUMB_MAX_SIDE;
+        wil::com_ptr<ID2D1Bitmap1> bmp = build_pending_bitmap(r, max_side);
         if (!bmp) return nullptr;
         ID2D1Bitmap1* raw = bmp.get();
-        pending_bmps_.emplace(pending_id, std::move(bmp));
+        PendingBitmaps& slot = pending_bmps_[pending_id];
+        if (full_preview) {
+            slot.preview = std::move(bmp);
+        } else {
+            slot.thumb = std::move(bmp);
+        }
         return raw;
     }
 
@@ -594,6 +628,30 @@ private:
             rc.line2 += std::wstring_view{format_duration_ms(e.duration_ms)};
         }
         rc.ts = format_timestamp(e.created_at);
+
+        rc.footer_title = !rc.window_title.empty()
+            ? ulp::str::concat_strings(rc.window_title, L"  —  ", rc.filename)
+            : rc.filename;
+
+        rc.footer_sub.clear();
+        if (!rc.process_name.empty()) {
+            append_to(rc.footer_sub, rc.process_name, L"  •  ");
+        }
+        rc.footer_sub += (e.mode == CaptureMode::Full ? L"Full Screen" : (e.mode == CaptureMode::Region ? L"Region" : L"Recording"));
+        if (!rc.format.empty()) {
+            append_to(rc.footer_sub, L"  •  ", rc.format);
+        }
+        if (e.width > 0 && e.height > 0) {
+            append_to(rc.footer_sub, L"  •  ", to_fixed_wstr<16>(e.width), L"×", to_fixed_wstr<16>(e.height));
+        }
+        if (is_pending_id(e.id)) {
+            append_to(rc.footer_sub, L"  •  Saving…");
+        } else if (e.size_bytes > 0) {
+            append_to(rc.footer_sub, L"  •  ", format_size(e.size_bytes));
+        }
+        if (!rc.ts.empty()) {
+            append_to(rc.footer_sub, L"  •  ", rc.ts);
+        }
     }
 
     [[nodiscard]] const RowItem* row_at(int idx) const {
@@ -1144,6 +1202,10 @@ private:
     void sync_preview_media() {
         reset_preview_zoom();
         scrubbing_video_ = false;
+        const int64_t keep_pending_preview = (focused_row_ && is_pending_id(focused_row_->entry.id)) ? focused_row_->entry.id : 0;
+        for (auto& [pid, pb] : pending_bmps_) {
+            if (pid != keep_pending_preview) pb.preview.reset();
+        }
         if (!focused_row_) {
             video_.close();
             set_video_timer(false);
@@ -1637,9 +1699,7 @@ private:
             case IdRow:
                 if (const RowItem* item = row_at(idx)) {
                     const RowCache& rc = item->cache;
-                    title = !rc.window_title.empty()
-                        ? ulp::str::concat_strings(rc.window_title, L"  —  ", rc.filename)
-                        : rc.filename;
+                    title = rc.footer_title;
                     subtitle = rc.wpath;
                     return !title.empty() || !subtitle.empty();
                 }
@@ -1652,9 +1712,7 @@ private:
                 }
                 if (focused_row_) {
                     const RowCache& rc = focused_row_->cache;
-                    title = !rc.window_title.empty()
-                        ? ulp::str::concat_strings(rc.window_title, L"  —  ", rc.filename)
-                        : rc.filename;
+                    title = rc.footer_title;
                     subtitle = rc.wpath;
                     return !title.empty() || !subtitle.empty();
                 }
@@ -1860,7 +1918,7 @@ private:
             const D2D1_RECT_F rr = row_rect_at(i);
             const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
             if (is_pending_id(item->entry.id)) {
-                if (ID2D1Bitmap1* bmp = pending_bitmap_for(item->entry.id)) {
+                if (ID2D1Bitmap1* bmp = pending_bitmap_for(item->entry.id, false)) {
                     cv.fill_bitmap_round(bmp, tr, 7.0f, ThumbFit::Crop);
                 }
             } else {
@@ -1899,7 +1957,7 @@ private:
             const D2D1_RECT_F rr = row_rect_at(i);
             const D2D1_RECT_F tr = rect(rr.left + 8.0f, rr.top + 8.0f, 84.0f, ROW_H - 16.0f);
             const bool has_thumb = pending
-                ? pending_bmps_.contains(e.id)
+                ? has_pending_thumb(e.id)
                 : (sh_.thumbs.get(static_cast<uint64_t>(e.id)) != nullptr);
             if (!has_thumb) {
                 cv.icon(e.kind == CaptureKind::Video ? glyph::video : glyph::photo, tr, cv.theme().outline, Font::Icon);
@@ -2054,7 +2112,7 @@ private:
             const bool pending = is_pending_id(e->id);
             ID2D1Bitmap1* bmp = nullptr;
             if (pending) {
-                bmp = pending_bitmap_for(e->id);
+                bmp = pending_bitmap_for(e->id, true);
             } else {
                 const auto tid = static_cast<uint64_t>(e->id);
                 bmp = sh_.previews.get(tid);
@@ -2135,49 +2193,26 @@ private:
             top_line.append(L" captures selected");
             cv.text(top_line, rect(foot.left + 12.0f, foot.top + 8.0f, info_w, 20.0f), Font::SmallSemi, cv.theme().on_surface);
 
-            std::wstring sub;
+            FixedWString<128> sub;
             if (sum.image_count > 0) {
-                append_to(sub, format_count(sum.image_count).view(), sum.image_count == 1 ? L" image" : L" images");
+                sub.append(format_count(sum.image_count));
+                sub.append(sum.image_count == 1 ? L" image" : L" images");
             }
             if (sum.video_count > 0) {
-                if (!sub.empty()) sub += L"  •  ";
-                append_to(sub, format_count(sum.video_count).view(), sum.video_count == 1 ? L" video" : L" videos");
+                if (!sub.empty()) sub.append(L"  •  ");
+                sub.append(format_count(sum.video_count));
+                sub.append(sum.video_count == 1 ? L" video" : L" videos");
             }
             if (sum.total_bytes > 0) {
-                if (!sub.empty()) sub += L"  •  ";
-                append_to(sub, format_size(sum.total_bytes).view(), L" total");
+                if (!sub.empty()) sub.append(L"  •  ");
+                sub.append(format_size(sum.total_bytes));
+                sub.append(L" total");
             }
             cv.text(sub, rect(foot.left + 12.0f, foot.top + 28.0f, info_w, 18.0f), Font::Caption, cv.theme().on_surface_variant);
         } else if (focused_row_) {
             const RowCache& sel_rc = focused_row_->cache;
-            std::wstring top_line;
-            if (!sel_rc.window_title.empty()) {
-                top_line = ulp::str::concat_strings(sel_rc.window_title, L"  —  ", sel_rc.filename);
-            } else {
-                top_line = sel_rc.filename;
-            }
-            cv.text(top_line, rect(foot.left + 12.0f, foot.top + 8.0f, info_w, 20.0f), Font::SmallSemi, cv.theme().on_surface);
-
-            std::wstring sub;
-            if (!sel_rc.process_name.empty()) {
-                append_to(sub, sel_rc.process_name, L"  •  ");
-            }
-            sub += (e->mode == CaptureMode::Full ? L"Full Screen" : (e->mode == CaptureMode::Region ? L"Region" : L"Recording"));
-            if (!sel_rc.format.empty()) {
-                append_to(sub, L"  •  ", sel_rc.format);
-            }
-            if (e->width > 0 && e->height > 0) {
-                append_to(sub, L"  •  ", to_fixed_wstr<16>(e->width), L"×", to_fixed_wstr<16>(e->height));
-            }
-            if (is_pending_id(e->id)) {
-                append_to(sub, L"  •  Saving…");
-            } else if (e->size_bytes > 0) {
-                append_to(sub, L"  •  ", format_size(e->size_bytes));
-            }
-            if (!sel_rc.ts.empty()) {
-                append_to(sub, L"  •  ", sel_rc.ts);
-            }
-            cv.text(sub, rect(foot.left + 12.0f, foot.top + 28.0f, info_w, 18.0f), Font::Caption, cv.theme().on_surface_variant);
+            cv.text(sel_rc.footer_title, rect(foot.left + 12.0f, foot.top + 8.0f, info_w, 20.0f), Font::SmallSemi, cv.theme().on_surface);
+            cv.text(sel_rc.footer_sub, rect(foot.left + 12.0f, foot.top + 28.0f, info_w, 18.0f), Font::Caption, cv.theme().on_surface_variant);
         }
         if (info_w > 40.0f) {
             cv.hit(D2D1::RectF(foot.left + 8.0f, foot.top + 4.0f, foot.left + 12.0f + info_w, info_bot), IdFooterInfo);
@@ -3077,7 +3112,7 @@ private:
     int total_count_ = 0;
     std::vector<int64_t> search_ids_;
     std::vector<RowItem> pending_rows_;
-    std::unordered_map<int64_t, wil::com_ptr<ID2D1Bitmap1>> pending_bmps_;
+    std::unordered_map<int64_t, PendingBitmaps> pending_bmps_;
     std::vector<uint8_t> pending_scale_scratch_;
     float loading_phase_ = 0.0f;
     mutable std::vector<CachedPage> page_cache_;

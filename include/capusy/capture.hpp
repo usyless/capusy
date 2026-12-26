@@ -53,11 +53,11 @@ struct VirtualGpuCapture {
 
 /// Pure snap candidate rectangle (in virtual-screen physical pixels).
 struct SnapWindow {
+    HWND hwnd = nullptr;        // top-level window handle for lazy WindowInfo lookup on confirm
     RECT outer{};               // DWM extended frame bounds (visual window border)
     RECT client{};              // inner client area (may equal outer)
     std::vector<RECT> children; // visible child control rects inside this window
     int z_order = 0;            // 0 = frontmost
-    WindowInfo info{};          // window title & executable name for history metadata
 };
 
 struct SnapTargets {
@@ -273,9 +273,9 @@ inline SnapTargets enumerate_snap_targets(const std::vector<MonitorInfo>& monito
         }
 
         SnapWindow sw;
+        sw.hwnd = hwnd;
         sw.outer = outer;
         sw.z_order = c->z++;
-        sw.info = query_window_info(hwnd);
 
         RECT cr{};
         if (GetClientRect(hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
@@ -452,25 +452,47 @@ inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap,
 
 /// Resolves the most relevant window title & process name for a captured region `r`.
 /// Prefers the frontmost visible window containing the region's center, then largest overlap, falling back to `fallback`.
+/// Queries `WindowInfo` lazily for the winning `HWND` only.
 [[nodiscard]] inline WindowInfo window_info_for_rect(const SnapTargets& targets, RECT r, const WindowInfo& fallback = {}) {
     if (rect_valid(r)) {
         const POINT center{.x = (r.left + r.right) / 2, .y = (r.top + r.bottom) / 2};
         for (const SnapWindow& win : targets.windows) {
-            if (rect_contains_pt(win.outer, center) && (!win.info.title.empty() || !win.info.process_name.empty())) {
-                return win.info;
+            if (!win.hwnd || !rect_contains_pt(win.outer, center)) continue;
+            WindowInfo info = query_window_info(win.hwnd);
+            if (!info.title.empty() || !info.process_name.empty()) {
+                return info;
             }
         }
         int64_t best_area = 0;
-        const WindowInfo* best_info = nullptr;
+        HWND best_hwnd = nullptr;
         for (const SnapWindow& win : targets.windows) {
-            if (win.info.title.empty() && win.info.process_name.empty()) continue;
+            if (!win.hwnd) continue;
             const int64_t a = rect_area(rect_intersect(win.outer, r));
             if (a > best_area) {
                 best_area = a;
-                best_info = &win.info;
+                best_hwnd = win.hwnd;
             }
         }
-        if (best_info) return *best_info;
+        if (best_hwnd) {
+            WindowInfo info = query_window_info(best_hwnd);
+            if (!info.title.empty() || !info.process_name.empty()) {
+                return info;
+            }
+            std::vector<std::pair<int64_t, HWND>> others;
+            for (const SnapWindow& win : targets.windows) {
+                if (!win.hwnd || win.hwnd == best_hwnd) continue;
+                const int64_t a = rect_area(rect_intersect(win.outer, r));
+                if (a > 0) others.emplace_back(a, win.hwnd);
+            }
+            std::ranges::sort(others, [](const auto& a, const auto& b) noexcept { return a.first > b.first; });
+            for (const auto& [area, hwnd] : others) {
+                (void)area;
+                WindowInfo alt = query_window_info(hwnd);
+                if (!alt.title.empty() || !alt.process_name.empty()) {
+                    return alt;
+                }
+            }
+        }
     }
     return fallback;
 }
