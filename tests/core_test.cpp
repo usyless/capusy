@@ -247,7 +247,11 @@ static void test_history_store() {
     const auto migrated = store.list_recent(10);
     CHECK(migrated.has_value() && migrated->size() == 1 && (*migrated)[0].path == "C:\\old.png" && (*migrated)[0].window_title.empty());
     CHECK(store.insert(e1, &err));
+    store.release_memory();
+    const auto after_release = store.list_recent(10);
+    CHECK(after_release.has_value() && after_release->size() == 2);
     store.close();
+    store.release_memory(); // no-op when closed
     fs::remove(tmp, ec);
     fs::remove(tmp.wstring() + L"-wal", ec);
     fs::remove(tmp.wstring() + L"-shm", ec);
@@ -1222,9 +1226,16 @@ static void test_capture_pipeline_state() {
         const auto bytes = st.wait_encoded(2000u);
         CHECK(bytes.size() == 4u && bytes[0] == 0x89 && bytes[1] == 0x50);
         CHECK(st.wait_saved(2000u));
-        CHECK(st.is_encoded() && st.is_saved());
-        // PNG bytes remain available after disk save for late clipboard pastes
+        CHECK(st.is_encoded() && st.is_saved() && st.is_saved_ok());
+        // PNG bytes remain available after disk save for immediate clipboard pastes
+        const auto retained = st.acquire_encoded(0u);
+        CHECK(retained && retained->size() == 4u && (*retained)[0] == 0x89);
         CHECK(st.wait_encoded(0u).size() == 4u);
+        // Idle trim drops the in-memory PNG bytes once backed by disk, while existing handles stay valid
+        CHECK(st.trim_encoded_if_saved());
+        CHECK(!st.acquire_encoded(0u));
+        CHECK(st.wait_encoded(0u).empty());
+        CHECK(retained->size() == 4u && (*retained)[0] == 0x89);
     }
     // 2. Non-PNG format releases encoded buffer once saved to disk
     {
@@ -1233,16 +1244,32 @@ static void test_capture_pipeline_state() {
         st.has_png_format = false;
         st.publish_encoded({0xFF, 0xD8, 0xFF}, true);
         CHECK(st.wait_encoded(0u).size() == 3u);
+        CHECK(!st.is_saved_ok());
+        CHECK(!st.trim_encoded_if_saved());
         st.publish_saved(true);
         CHECK(st.wait_saved(0u));
+        CHECK(st.is_saved_ok());
         CHECK(st.wait_encoded(0u).empty());
     }
-    // 3. Encode failure automatically unblocks disk wait as failed
+    // 3. Save failure preserves PNG bytes (cannot lazily re-read from disk)
+    {
+        CapturePipelineState st;
+        st.path = L"C:\\captures\\failed.png";
+        st.has_png_format = true;
+        st.publish_encoded({0x89, 0x50, 0x4E, 0x47}, true);
+        st.publish_saved(false);
+        CHECK(st.is_saved() && !st.is_saved_ok());
+        CHECK(!st.trim_encoded_if_saved());
+        const auto kept = st.acquire_encoded(0u);
+        CHECK(kept && kept->size() == 4u);
+    }
+    // 4. Encode failure automatically unblocks disk wait as failed
     {
         CapturePipelineState st;
         st.has_png_format = true;
         st.publish_encoded({}, false);
-        CHECK(st.is_encoded() && st.is_saved());
+        CHECK(st.is_encoded() && st.is_saved() && !st.is_saved_ok());
+        CHECK(!st.trim_encoded_if_saved());
         CHECK(st.wait_encoded(0u).empty());
         CHECK(!st.wait_saved(0u));
     }

@@ -472,7 +472,7 @@ private:
 
         bool copied = false;
         if (sh_.settings.auto_copy_clipboard) {
-            copied = copy_capture_to_clipboard(res.path.wstring(), false, nullptr);
+            copied = copy_capture_to_clipboard(res.path.wstring(), false, nullptr, &sh_.clipboard_tracker);
         }
         if (history_win_->visible()) history_win_->reload_entries(false);
         if (sh_.settings.show_corner_toast) {
@@ -555,8 +555,8 @@ private:
                     disk_queue_.pop_front();
                 }
 
-                const auto bytes = job.state ? job.state->wait_encoded(0u) : std::span<const uint8_t>{};
-                const bool saved = !bytes.empty() && write_encoded_image_file(job.path, bytes);
+                const auto bytes = job.state ? job.state->acquire_encoded(0u) : std::shared_ptr<const std::vector<uint8_t>>{};
+                const bool saved = bytes && !bytes->empty() && write_encoded_image_file(job.path, *bytes);
                 if (job.state) job.state->publish_saved(saved);
 
                 int64_t entry_id = 0;
@@ -673,7 +673,7 @@ private:
 
         // 4. Put the in-memory capture on the clipboard immediately (instant CF_DIB, zero Shell/disk stalls).
         if (auto_copy) {
-            const bool copied = copy_live_capture_to_clipboard(shared_raster, state);
+            const bool copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker);
             if (sh_.settings.show_corner_toast) {
                 toast_win_->update_capture_copied(job_id, copied);
             }
@@ -830,11 +830,13 @@ private:
     void perform_idle_trim() {
         if (any_ui_active()) return;
         if (history_win_) history_win_->release_idle_resources();
+        sh_.clipboard_tracker.trim_all();
         sh_.thumbs.clear();
         sh_.thumbs.stop();
         sh_.previews.clear();
         sh_.previews.stop();
         sh_.fonts.clear_caches();
+        sh_.history.release_memory();
         sh_.gfx.release_device();
 #ifdef CAPUSY_HAS_MIMALLOC_HEADER
         mi_collect(true);

@@ -2212,7 +2212,7 @@ private:
         if (items.empty()) return;
         if (items.size() == 1 && is_pending_id(items[0].id)) {
             if (const PendingCapture* p = sh_.find_pending_by_entry_id(items[0].id)) {
-                (void)copy_live_capture_to_clipboard(p->raster, p->state);
+                (void)copy_live_capture_to_clipboard(p->raster, p->state, &sh_.clipboard_tracker);
             }
             return;
         }
@@ -2224,7 +2224,7 @@ private:
         }
         if (paths.empty()) return;
         const bool single_image = (paths.size() == 1 && items.size() == 1 && items[0].kind == CaptureKind::Image);
-        (void)copy_captures_to_clipboard(paths, single_image);
+        (void)copy_captures_to_clipboard(paths, single_image, nullptr, &sh_.clipboard_tracker);
     }
 
     void reveal_selected_entries() {

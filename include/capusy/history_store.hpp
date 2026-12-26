@@ -576,6 +576,14 @@ public:
         close_locked();
     }
 
+    /// Releases unused SQLite page-cache memory while keeping the database connection open.
+    void release_memory() noexcept {
+        const std::scoped_lock lk{mx_};
+        if (db_) {
+            (void)sqlite3_db_release_memory(db_);
+        }
+    }
+
     [[nodiscard]] bool opened() const noexcept {
         const std::scoped_lock lk{mx_};
         return db_ != nullptr;

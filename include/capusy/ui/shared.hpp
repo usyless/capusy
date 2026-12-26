@@ -129,7 +129,83 @@ struct PendingCapture {
     uint64_t job_id = 0;
     CaptureEntry entry; // Uses negative id (`-static_cast<int64_t>(job_id)`) until persisted in SQLite.
     std::shared_ptr<const Raster> raster;
-    std::shared_ptr<const CapturePipelineState> state;
+    std::shared_ptr<CapturePipelineState> state;
+};
+
+/// Shared trimmable payload held by `ClipboardDataObject` and weakly tracked by `ClipboardTrimTracker`.
+/// Lets idle trim drop large retained `Raster` and PNG buffers once the backing file is on disk,
+/// while `GetData()` lazily re-reads/decodes from disk if a consumer pastes later.
+struct ClipboardPayload {
+    std::shared_ptr<CapturePipelineState> state;
+    std::vector<std::wstring> static_paths;
+
+    mutable std::mutex mx;
+    std::shared_ptr<const Raster> raster;
+    std::shared_ptr<const std::vector<uint8_t>> static_png;
+
+    bool trim_if_backed_by_disk() noexcept {
+        const bool can_trim = state ? (state->is_saved_ok() && !state->path.empty()) : !static_paths.empty();
+        if (!can_trim) return false;
+
+        std::shared_ptr<const Raster> drop_raster;
+        std::shared_ptr<const std::vector<uint8_t>> drop_png;
+        {
+            const std::scoped_lock lk{mx};
+            drop_raster = std::move(raster);
+            drop_png = std::move(static_png);
+        }
+        if (state) {
+            (void)state->trim_encoded_if_saved();
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool has_cached_buffers() const noexcept {
+        {
+            const std::scoped_lock lk{mx};
+            if (raster || (static_png && !static_png->empty())) return true;
+        }
+        return state && state->acquire_encoded(0u) != nullptr;
+    }
+};
+
+/// Weakly tracks active `ClipboardDataObject` payloads so `perform_idle_trim()` can release
+/// multi-megabyte cached image/PNG buffers even while Windows holds a COM ref on the clipboard.
+class ClipboardTrimTracker {
+public:
+    void track(const std::shared_ptr<ClipboardPayload>& payload) {
+        if (!payload) return;
+        const std::scoped_lock lk{mx_};
+        std::erase_if(entries_, [](const std::weak_ptr<ClipboardPayload>& w) noexcept {
+            return w.expired();
+        });
+        entries_.emplace_back(payload);
+    }
+
+    void trim_all() {
+        std::vector<std::shared_ptr<ClipboardPayload>> live;
+        {
+            const std::scoped_lock lk{mx_};
+            live.reserve(entries_.size());
+            std::erase_if(entries_, [&](const std::weak_ptr<ClipboardPayload>& w) {
+                if (auto p = w.lock()) {
+                    live.push_back(std::move(p));
+                    return false;
+                }
+                return true;
+            });
+            if (entries_.empty()) {
+                std::vector<std::weak_ptr<ClipboardPayload>>{}.swap(entries_);
+            }
+        }
+        for (const auto& p : live) {
+            (void)p->trim_if_backed_by_disk();
+        }
+    }
+
+private:
+    std::mutex mx_;
+    std::vector<std::weak_ptr<ClipboardPayload>> entries_;
 };
 
 /// Shared application state (UI thread only unless noted).
@@ -142,6 +218,7 @@ struct Shared {
     Thumbs thumbs{96, false};
     Thumbs previews{4, true};
     AsyncRecycleBin recycle_bin;
+    ClipboardTrimTracker clipboard_tracker;
     std::vector<PendingCapture> pending_captures;
 
     std::array<HotkeyStatus, HOTKEY_COUNT> hotkey_status{};
@@ -503,23 +580,30 @@ inline HGLOBAL alloc_hglobal_hdrop(std::span<const std::wstring> paths) noexcept
 
 /// Lightweight COM `IDataObject` for the clipboard that avoids `ILCreateFromPathW` / `SHCreateDataObject`
 /// (eliminating Shell/OneDrive namespace stalls) and serves in-memory captures immediately:
-///   - `CF_DIB`:   instant single-pass conversion from `Raster`
-///   - `PNG`:      served from in-memory `CapturePipelineState` (or preloaded PNG bytes), zero disk re-read
+///   - `CF_DIB`:   instant single-pass conversion from `Raster` (lazily decoded from disk after idle trim)
+///   - `PNG`:      served from in-memory `CapturePipelineState` / preloaded PNG bytes (lazily re-read after idle trim)
 ///   - `CF_HDROP` + `CFSTR_PREFERREDDROPEFFECT`: served directly from path(s) once flushed to disk
 class ClipboardDataObject final : public IDataObject {
 public:
     /// Live in-memory screenshot capture (zero wait for disk/SQLite on `OleSetClipboard` and `CF_DIB`).
     ClipboardDataObject(std::shared_ptr<const Raster> raster,
-                        std::shared_ptr<const CapturePipelineState> state) noexcept
-        : raster_{std::move(raster)}, state_{std::move(state)} {
+                        std::shared_ptr<CapturePipelineState> state)
+        : payload_{std::make_shared<ClipboardPayload>()} {
+        payload_->raster = std::move(raster);
+        payload_->state = std::move(state);
         init_formats();
     }
 
     /// Already-saved file(s) from history or recording (optional in-memory raster & PNG bytes).
     ClipboardDataObject(std::vector<std::wstring> paths,
                         std::shared_ptr<const Raster> raster = {},
-                        std::vector<uint8_t> png_bytes = {}) noexcept
-        : raster_{std::move(raster)}, static_paths_{std::move(paths)}, static_png_{std::move(png_bytes)} {
+                        std::vector<uint8_t> png_bytes = {})
+        : payload_{std::make_shared<ClipboardPayload>()} {
+        payload_->static_paths = std::move(paths);
+        payload_->raster = std::move(raster);
+        if (!png_bytes.empty()) {
+            payload_->static_png = std::make_shared<const std::vector<uint8_t>>(std::move(png_bytes));
+        }
         init_formats();
     }
 
@@ -527,6 +611,8 @@ public:
     ClipboardDataObject& operator=(const ClipboardDataObject&) = delete;
     ClipboardDataObject(ClipboardDataObject&&) = delete;
     ClipboardDataObject& operator=(ClipboardDataObject&&) = delete;
+
+    [[nodiscard]] const std::shared_ptr<ClipboardPayload>& payload() const noexcept { return payload_; }
 
     IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
         if (!ppv) return E_POINTER;
@@ -558,22 +644,60 @@ public:
         HGLOBAL h = nullptr;
         try {
             if (pfe->cfFormat == CF_DIB) {
-                if (raster_) h = alloc_hglobal_dib_from_raster(*raster_);
+                std::shared_ptr<const Raster> raster;
+                {
+                    const std::scoped_lock lk{payload_->mx};
+                    raster = payload_->raster;
+                }
+                if (raster) {
+                    h = alloc_hglobal_dib_from_raster(*raster);
+                } else {
+                    const std::wstring* fallback_path = nullptr;
+                    if (payload_->state && payload_->state->is_saved_ok() && !payload_->state->path.empty()) {
+                        fallback_path = &payload_->state->path;
+                    } else if (payload_->static_paths.size() == 1 && !payload_->static_paths[0].empty()) {
+                        fallback_path = payload_->static_paths.data();
+                    }
+                    if (fallback_path) {
+                        if (const auto decoded = decode_image(*fallback_path, 0, false)) {
+                            h = alloc_hglobal_dib_from_raster(*decoded);
+                        }
+                    }
+                }
             } else if (pfe->cfFormat == clipboard_format_png()) {
-                if (state_) {
-                    const auto bytes = state_->wait_encoded(5000u);
-                    if (!bytes.empty()) h = alloc_hglobal_bytes(bytes.data(), bytes.size());
-                } else if (!static_png_.empty()) {
-                    h = alloc_hglobal_bytes(static_png_.data(), static_png_.size());
+                const std::wstring* fallback_path = nullptr;
+                if (payload_->state) {
+                    if (const auto bytes = payload_->state->acquire_encoded(5000u); bytes && !bytes->empty()) {
+                        h = alloc_hglobal_bytes(bytes->data(), bytes->size());
+                    } else if (payload_->state->is_saved_ok() && !payload_->state->path.empty()) {
+                        fallback_path = &payload_->state->path;
+                    }
+                } else {
+                    std::shared_ptr<const std::vector<uint8_t>> png;
+                    {
+                        const std::scoped_lock lk{payload_->mx};
+                        png = payload_->static_png;
+                    }
+                    if (png && !png->empty()) {
+                        h = alloc_hglobal_bytes(png->data(), png->size());
+                    } else if (payload_->static_paths.size() == 1 && !payload_->static_paths[0].empty()) {
+                        fallback_path = payload_->static_paths.data();
+                    }
+                }
+                if (!h && fallback_path) {
+                    if (const auto bytes = ulp::fs::read_as_bytes(*fallback_path);
+                        bytes && !bytes->empty() && bytes->size() < (128ull << 20u)) {
+                        h = alloc_hglobal_bytes(bytes->data(), bytes->size());
+                    }
                 }
             } else if (pfe->cfFormat == CF_HDROP) {
-                if (state_) {
-                    if (state_->wait_saved(8000u) && !state_->path.empty()) {
-                        const std::span<const std::wstring> one{&state_->path, 1};
+                if (payload_->state) {
+                    if (payload_->state->wait_saved(8000u) && !payload_->state->path.empty()) {
+                        const std::span<const std::wstring> one{&payload_->state->path, 1};
                         h = alloc_hglobal_hdrop(one);
                     }
-                } else if (!static_paths_.empty()) {
-                    h = alloc_hglobal_hdrop(static_paths_);
+                } else if (!payload_->static_paths.empty()) {
+                    h = alloc_hglobal_hdrop(payload_->static_paths);
                 }
             } else if (pfe->cfFormat == clipboard_format_drop_effect()) {
                 const DWORD effect = DROPEFFECT_COPY;
@@ -649,14 +773,16 @@ private:
 
     void init_formats() noexcept {
         // Advertise CF_DIB first so clipboard viewers and image paste targets get an instant 0ms hit.
-        if (raster_ && raster_->w > 0 && raster_->h > 0) {
+        if (payload_->raster && payload_->raster->w > 0 && payload_->raster->h > 0) {
             add_format(CF_DIB);
         }
-        const bool has_png = (state_ && state_->has_png_format) || !static_png_.empty();
+        const bool has_png = (payload_->state && payload_->state->has_png_format) ||
+                             (payload_->static_png && !payload_->static_png->empty());
         if (has_png) {
             add_format(clipboard_format_png());
         }
-        const bool has_paths = (state_ && !state_->path.empty()) || !static_paths_.empty();
+        const bool has_paths = (payload_->state && !payload_->state->path.empty()) ||
+                               !payload_->static_paths.empty();
         if (has_paths) {
             add_format(CF_HDROP);
             add_format(clipboard_format_drop_effect());
@@ -664,10 +790,7 @@ private:
     }
 
     std::atomic<ULONG> ref_count_{1};
-    std::shared_ptr<const Raster> raster_;
-    std::shared_ptr<const CapturePipelineState> state_;
-    std::vector<std::wstring> static_paths_;
-    std::vector<uint8_t> static_png_;
+    std::shared_ptr<ClipboardPayload> payload_;
     std::array<FORMATETC, 4> formats_{};
     size_t format_count_ = 0;
 };
@@ -685,15 +808,20 @@ inline bool ole_set_clipboard_with_retry(IDataObject* obj) noexcept {
 
 /// Immediately sets the clipboard for an in-flight screenshot capture using in-memory data.
 inline bool copy_live_capture_to_clipboard(std::shared_ptr<const Raster> raster,
-                                           std::shared_ptr<const CapturePipelineState> state) {
+                                           std::shared_ptr<CapturePipelineState> state,
+                                           ClipboardTrimTracker* tracker = nullptr) {
     if (!raster && !state) return false;
-    wil::com_ptr<IDataObject> obj;
+    wil::com_ptr<ClipboardDataObject> obj;
     obj.attach(new (std::nothrow) ClipboardDataObject(std::move(raster), std::move(state)));
     if (!obj) return false;
-    return ole_set_clipboard_with_retry(obj.get());
+    const bool ok = ole_set_clipboard_with_retry(obj.get());
+    if (ok && tracker) tracker->track(obj->payload());
+    return ok;
 }
 
-inline bool copy_captures_to_clipboard(std::span<const std::wstring> paths, bool single_is_image, const Raster* raster = nullptr) {
+inline bool copy_captures_to_clipboard(std::span<const std::wstring> paths, bool single_is_image,
+                                       const Raster* raster = nullptr,
+                                       ClipboardTrimTracker* tracker = nullptr) {
     if (paths.empty()) return false;
     std::vector<std::wstring> path_list(paths.begin(), paths.end());
     std::shared_ptr<const Raster> owned_raster;
@@ -713,14 +841,17 @@ inline bool copy_captures_to_clipboard(std::span<const std::wstring> paths, bool
             }
         }
     }
-    wil::com_ptr<IDataObject> obj;
+    wil::com_ptr<ClipboardDataObject> obj;
     obj.attach(new (std::nothrow) ClipboardDataObject(std::move(path_list), std::move(owned_raster), std::move(png_bytes)));
     if (!obj) return false;
-    return ole_set_clipboard_with_retry(obj.get());
+    const bool ok = ole_set_clipboard_with_retry(obj.get());
+    if (ok && tracker) tracker->track(obj->payload());
+    return ok;
 }
 
-inline bool copy_capture_to_clipboard(const std::wstring& path, bool is_image, const Raster* raster = nullptr) {
-    return copy_captures_to_clipboard(std::span<const std::wstring>{&path, 1}, is_image, raster);
+inline bool copy_capture_to_clipboard(const std::wstring& path, bool is_image, const Raster* raster = nullptr,
+                                      ClipboardTrimTracker* tracker = nullptr) {
+    return copy_captures_to_clipboard(std::span<const std::wstring>{&path, 1}, is_image, raster, tracker);
 }
 
 } // namespace capusy::ui

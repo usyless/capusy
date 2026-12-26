@@ -148,10 +148,10 @@ public:
         return init(dw_, clamped);
     }
 
-    void clear_caches() noexcept {
-        width_cache_.clear();
-        single_line_cache_.clear();
-        wrapped_cache_.clear();
+    void clear_caches() {
+        decltype(width_cache_){}.swap(width_cache_);
+        decltype(single_line_cache_){}.swap(single_line_cache_);
+        decltype(wrapped_cache_){}.swap(wrapped_cache_);
     }
 
     [[nodiscard]] IDWriteTextFormat* get(Font f) const noexcept { return formats_[static_cast<size_t>(f)].get(); }

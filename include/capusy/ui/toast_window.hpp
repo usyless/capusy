@@ -287,6 +287,7 @@ public:
         full_dirty_ = true;
         reset_draw_cache();
         std::wstring{}.swap(path_);
+        std::vector<uint8_t>{}.swap(downsample_scratch_);
         thumb_bmp_.reset();
         cloak_window(hwnd_, true);
         ShowWindow(hwnd_, SW_HIDE);

@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -230,10 +231,16 @@ struct CapturePipelineState {
     bool has_png_format = false;
 
     void publish_encoded(std::vector<uint8_t> bytes, bool ok) {
+        std::shared_ptr<const std::vector<uint8_t>> next;
+        if (ok && !bytes.empty()) {
+            next = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+        }
+        std::shared_ptr<const std::vector<uint8_t>> drop;
         {
             const std::scoped_lock lk{mx_};
-            encoded_bytes_ = std::move(bytes);
-            encode_ok_ = ok && !encoded_bytes_.empty();
+            drop = std::move(encoded_bytes_);
+            encoded_bytes_ = std::move(next);
+            encode_ok_ = encoded_bytes_ != nullptr;
             encode_done_ = true;
             if (!encode_ok_) {
                 disk_ok_ = false;
@@ -244,26 +251,38 @@ struct CapturePipelineState {
     }
 
     void publish_saved(bool ok) {
+        std::shared_ptr<const std::vector<uint8_t>> drop;
         {
             const std::scoped_lock lk{mx_};
             disk_ok_ = ok;
             disk_done_ = true;
             if (!has_png_format) {
-                std::vector<uint8_t>{}.swap(encoded_bytes_);
+                drop = std::move(encoded_bytes_);
             }
         }
         cv_.notify_all();
     }
 
-    /// Waits up to `timeout_ms` for in-memory encoding to finish and returns the immutable encoded bytes
-    /// (empty span if encoding failed or timed out).
-    [[nodiscard]] std::span<const uint8_t> wait_encoded(uint32_t timeout_ms = 5000u) const {
+    /// Waits up to `timeout_ms` for in-memory encoding to finish and returns a shared handle to the
+    /// immutable encoded bytes (nullptr if encoding failed, timed out, or bytes were trimmed after disk save).
+    [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> acquire_encoded(uint32_t timeout_ms = 5000u) const {
         std::unique_lock lk{mx_};
         if (!encode_done_) {
             (void)cv_.wait_for(lk, std::chrono::milliseconds{timeout_ms}, [&] { return encode_done_; });
         }
         if (!encode_done_ || !encode_ok_) return {};
         return encoded_bytes_;
+    }
+
+    /// Waits up to `timeout_ms` for in-memory encoding to finish and returns the immutable encoded bytes
+    /// (empty span if encoding failed, timed out, or bytes were trimmed after disk save).
+    [[nodiscard]] std::span<const uint8_t> wait_encoded(uint32_t timeout_ms = 5000u) const {
+        std::unique_lock lk{mx_};
+        if (!encode_done_) {
+            (void)cv_.wait_for(lk, std::chrono::milliseconds{timeout_ms}, [&] { return encode_done_; });
+        }
+        if (!encode_done_ || !encode_ok_ || !encoded_bytes_) return {};
+        return *encoded_bytes_;
     }
 
     /// Waits up to `timeout_ms` for the encoded file to finish flushing to disk.
@@ -285,10 +304,27 @@ struct CapturePipelineState {
         return disk_done_;
     }
 
+    [[nodiscard]] bool is_saved_ok() const noexcept {
+        const std::scoped_lock lk{mx_};
+        return disk_done_ && disk_ok_;
+    }
+
+    /// Releases the in-memory encoded bytes once the file has been successfully flushed to disk.
+    /// Returns true if the capture is safely on disk, false if still saving or save failed.
+    bool trim_encoded_if_saved() noexcept {
+        std::shared_ptr<const std::vector<uint8_t>> drop;
+        {
+            const std::scoped_lock lk{mx_};
+            if (!disk_done_ || !disk_ok_) return false;
+            drop = std::move(encoded_bytes_);
+        }
+        return true;
+    }
+
 private:
     mutable std::mutex mx_;
     mutable std::condition_variable cv_;
-    std::vector<uint8_t> encoded_bytes_;
+    std::shared_ptr<const std::vector<uint8_t>> encoded_bytes_;
     bool encode_done_ = false;
     bool encode_ok_ = false;
     bool disk_done_ = false;
