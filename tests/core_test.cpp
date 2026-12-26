@@ -387,6 +387,31 @@ static void test_history_selection() {
     // Select all
     sel.select_all(shifted);
     CHECK(sel.count() == 3 && sel.selected_indices(shifted).size() == 3);
+
+    // Large selection bucket table shrinks back down on clear(), select_single(), and non-keeping reconcile()
+    std::vector<CaptureEntry> large_items;
+    large_items.reserve(2000u);
+    for (int64_t i = 1; i <= 2000; ++i) {
+        CaptureEntry e;
+        e.id = i;
+        large_items.push_back(std::move(e));
+    }
+    sel.select_all(large_items);
+    const size_t grown_buckets = sel.ids.bucket_count();
+    CHECK(sel.count() == 2000u && grown_buckets >= 1024u);
+
+    sel.clear();
+    CHECK(sel.empty() && sel.ids.bucket_count() < grown_buckets && sel.ids.bucket_count() <= 64u);
+
+    sel.select_all(large_items);
+    CHECK(sel.ids.bucket_count() >= 1024u);
+    sel.select_single(large_items, 0);
+    CHECK(sel.count() == 1u && sel.contains(1) && sel.ids.bucket_count() <= 64u);
+
+    sel.select_all(large_items);
+    CHECK(sel.ids.bucket_count() >= 1024u);
+    sel.reconcile(large_items, false);
+    CHECK(sel.count() == 1u && sel.ids.bucket_count() <= 64u);
 }
 
 static void test_history_search() {

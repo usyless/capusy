@@ -36,6 +36,8 @@ constexpr UINT TRAY_ID = 1;
 constexpr int HOTKEY_BASE_ID = 100;
 constexpr UINT_PTR TIMER_IDLE_TRIM = 50;
 constexpr UINT_PTR TIMER_REC_TRAY = 51;
+constexpr UINT_PTR TIMER_CLIPBOARD_TRIM = 52;
+constexpr UINT CLIPBOARD_TRIM_DELAY_MS = 8000;
 
 enum TrayMenuId : uint8_t {
     IdTrayFull = 200,
@@ -201,11 +203,13 @@ private:
                 register_hotkeys(false);
             }
         };
+        sh_.clipboard_tracker.set_on_tracked([this] { schedule_clipboard_trim(); });
         sh_.on_test_toast = [this] {
             if (!sh_.gfx.ensure_device(nullptr)) return;
             if (auto cap = capture_virtual_screen(false, sh_.gfx.d3d(), &sh_.wgc_staging, sh_.capture_pool.get())) {
                 toast_win_->show_capture(L"", &cap->raster, cap->raster.w, cap->raster.h, false, false);
             }
+            schedule_clipboard_trim();
         };
         sh_.on_visibility_changed = [this] { schedule_idle_trim(); };
         sh_.on_history_changed = [this] {
@@ -642,6 +646,7 @@ private:
         if (settings_win_ && settings_win_->visible()) {
             settings_win_->sync_and_invalidate();
         }
+        schedule_clipboard_trim();
         schedule_idle_trim();
     }
 
@@ -662,7 +667,10 @@ private:
         state->has_png_format = (fmt == ImageFormat::Png);
 
         ++in_flight_saves_;
-        if (tray_hwnd_) KillTimer(tray_hwnd_, TIMER_IDLE_TRIM);
+        if (tray_hwnd_) {
+            KillTimer(tray_hwnd_, TIMER_IDLE_TRIM);
+            KillTimer(tray_hwnd_, TIMER_CLIPBOARD_TRIM);
+        }
 
         // 1. Start in-memory encoding + disk write + SQLite insert in parallel on background workers.
         EncodeJob job{
@@ -855,6 +863,28 @@ private:
                sh_.background_jobs > 0;
     }
 
+    void schedule_clipboard_trim() noexcept {
+        if (!tray_hwnd_) return;
+        KillTimer(tray_hwnd_, TIMER_CLIPBOARD_TRIM);
+        if (in_flight_saves_ == 0) {
+            // Release heavy in-memory clipboard raster/PNG buffers (and idle pooled capture buffers)
+            // shortly after disk save completes, even while History or Settings stays open.
+            SetTimer(tray_hwnd_, TIMER_CLIPBOARD_TRIM, CLIPBOARD_TRIM_DELAY_MS, nullptr);
+        }
+    }
+
+    void perform_clipboard_trim() {
+        sh_.clipboard_tracker.trim_all();
+        if (in_flight_saves_ == 0 &&
+            !recorder_.recording() &&
+            !(region_overlay_ && region_overlay_->active())) {
+            if (sh_.capture_pool) sh_.capture_pool->trim();
+#ifdef CAPUSY_HAS_MIMALLOC_HEADER
+            mi_collect(true);
+#endif
+        }
+    }
+
     void schedule_idle_trim() noexcept {
         if (!tray_hwnd_) return;
         KillTimer(tray_hwnd_, TIMER_IDLE_TRIM);
@@ -867,6 +897,7 @@ private:
 
     void perform_idle_trim() {
         if (any_ui_active()) return;
+        if (tray_hwnd_) KillTimer(tray_hwnd_, TIMER_CLIPBOARD_TRIM);
         if (history_win_) history_win_->release_idle_resources();
         sh_.clipboard_tracker.trim_all();
         if (sh_.capture_pool) sh_.capture_pool->trim();
@@ -1166,6 +1197,9 @@ private:
                 if (wp == TIMER_IDLE_TRIM) {
                     KillTimer(hwnd, TIMER_IDLE_TRIM);
                     perform_idle_trim();
+                } else if (wp == TIMER_CLIPBOARD_TRIM) {
+                    KillTimer(hwnd, TIMER_CLIPBOARD_TRIM);
+                    perform_clipboard_trim();
                 } else if (wp == TIMER_REC_TRAY) {
                     if (recorder_.recording() && !recording_stopping_) {
                         update_tray_recording_visuals(true);

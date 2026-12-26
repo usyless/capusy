@@ -13,6 +13,7 @@
 #include <usylibpp/ui/system_events.hpp>
 #include <usylibpp/ui/vsync_loop.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <dwmapi.h>
@@ -177,13 +178,36 @@ struct ClipboardPayload {
 /// multi-megabyte cached image/PNG buffers even while Windows holds a COM ref on the clipboard.
 class ClipboardTrimTracker {
 public:
+    void set_on_tracked(std::function<void()> cb) {
+        const std::scoped_lock lk{mx_};
+        on_tracked_ = std::move(cb);
+    }
+
     void track(const std::shared_ptr<ClipboardPayload>& payload) {
         if (!payload) return;
+        std::function<void()> notify;
+        {
+            const std::scoped_lock lk{mx_};
+            std::erase_if(entries_, [](const std::weak_ptr<ClipboardPayload>& w) noexcept {
+                return w.expired();
+            });
+            entries_.emplace_back(payload);
+            const bool disk_backed_now = payload->state
+                ? (payload->state->is_saved_ok() && !payload->state->path.empty())
+                : !payload->static_paths.empty();
+            if (disk_backed_now && payload->has_cached_buffers()) {
+                notify = on_tracked_;
+            }
+        }
+        if (notify) notify();
+    }
+
+    [[nodiscard]] bool has_cached_buffers() const noexcept {
         const std::scoped_lock lk{mx_};
-        std::erase_if(entries_, [](const std::weak_ptr<ClipboardPayload>& w) noexcept {
-            return w.expired();
+        return std::ranges::any_of(entries_, [](const std::weak_ptr<ClipboardPayload>& w) noexcept {
+            const auto p = w.lock();
+            return p && p->has_cached_buffers();
         });
-        entries_.emplace_back(payload);
     }
 
     void trim_all() {
@@ -208,8 +232,9 @@ public:
     }
 
 private:
-    std::mutex mx_;
+    mutable std::mutex mx_;
     std::vector<std::weak_ptr<ClipboardPayload>> entries_;
+    std::function<void()> on_tracked_;
 };
 
 /// Shared application state (UI thread only unless noted).

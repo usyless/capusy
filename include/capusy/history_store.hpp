@@ -305,11 +305,19 @@ struct HistorySelection {
     [[nodiscard]] size_t count() const noexcept { return ids.size(); }
     [[nodiscard]] bool contains(int64_t id) const noexcept { return ids.contains(id); }
 
-    void clear() noexcept {
-        ids.clear();
+    void clear() {
+        decltype(ids){}.swap(ids);
         focus = -1;
         anchor = -1;
         anchor_id = -1;
+    }
+
+    void clear_ids_shrunk() {
+        if (ids.bucket_count() > 64u) {
+            decltype(ids){}.swap(ids);
+        } else {
+            ids.clear();
+        }
     }
 
     void select_single(std::span<const CaptureEntry> entries, int idx) {
@@ -318,7 +326,7 @@ struct HistorySelection {
             return;
         }
         const int64_t id = entries[static_cast<size_t>(idx)].id;
-        ids.clear();
+        clear_ids_shrunk();
         ids.insert(id);
         focus = idx;
         anchor = idx;
@@ -428,7 +436,7 @@ struct HistorySelection {
             return;
         }
         if (!keep_selection) {
-            ids.clear();
+            clear_ids_shrunk();
             anchor_id = -1;
         } else if (!ids.empty()) {
             std::unordered_set<int64_t> visible;

@@ -95,7 +95,8 @@ public:
         sh_.thumbs.start(hwnd_, WM_APP_THUMBS, 2);
         sh_.previews.start(hwnd_, WM_APP_THUMBS, 1);
 
-        reload_entries(true);
+        const int64_t restore_focus = was_visible ? 0 : std::exchange(saved_focus_id_, 0);
+        reload_entries(true, true, restore_focus);
         apply_dark_window(hwnd_, DWMSBT_MAINWINDOW, true);
         minimized_ = false;
         window_active_ = true;
@@ -165,7 +166,8 @@ public:
 
         sh_.previews.clear();
         sh_.thumbs.clear();
-        pending_bmps_.clear();
+        saved_focus_id_ = (focused_row_ && focused_row_->entry.id > 0) ? focused_row_->entry.id : 0;
+        decltype(pending_bmps_){}.swap(pending_bmps_);
         pending_rows_.clear();
         pending_rows_.shrink_to_fit();
         page_cache_.clear();
@@ -176,10 +178,15 @@ public:
         hits_.shrink_to_fit();
         scratch_hits_.clear();
         scratch_hits_.shrink_to_fit();
+        vis_rows_.clear();
+        vis_rows_.shrink_to_fit();
         pending_dirty_.clear();
         pending_dirty_.shrink_to_fit();
         dirty_dips_scratch_.clear();
         dirty_dips_scratch_.shrink_to_fit();
+        selection_.clear();
+        sel_summary_ = {};
+        sel_summary_dirty_ = true;
         focused_row_.reset();
         total_count_ = 0;
         unfiltered_count_ = 0;
@@ -196,10 +203,14 @@ public:
         if (sh_.on_visibility_changed) sh_.on_visibility_changed();
     }
 
-    /// Releases Media Foundation and any pending background video teardown once fully idle.
-    void release_idle_resources() noexcept {
+    /// Releases Media Foundation, background video teardown, and selection/cache tables once fully idle.
+    void release_idle_resources() {
         if (!visible()) {
             video_.shutdown();
+            selection_.clear();
+            sel_summary_ = {};
+            sel_summary_dirty_ = true;
+            decltype(pending_bmps_){}.swap(pending_bmps_);
         }
     }
 
@@ -826,7 +837,7 @@ private:
             sel_summary_dirty_ = true;
             return;
         }
-        selection_.ids.clear();
+        selection_.clear_ids_shrunk();
         selection_.ids.insert(item->entry.id);
         selection_.focus = idx;
         selection_.anchor = idx;
@@ -967,7 +978,7 @@ private:
             return;
         }
         if (!keep_selection) {
-            selection_.ids.clear();
+            selection_.clear_ids_shrunk();
             selection_.anchor_id = 0;
         } else if (!selection_.ids.empty()) {
             std::unordered_set<int64_t> next_ids;
@@ -3134,6 +3145,7 @@ private:
     mutable SelectionSummary sel_summary_{};
     mutable bool sel_summary_dirty_ = true;
     HistorySelection selection_;
+    int64_t saved_focus_id_ = 0;
     int deferred_select_idx_ = -1;
 
     std::vector<Hit> hits_;
