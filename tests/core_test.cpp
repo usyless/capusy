@@ -16,6 +16,7 @@
 #include <capusy/ui/flow.hpp>
 #include <capusy/ui/window_bounds.hpp>
 #include <usylibpp/ui/tooltip.hpp>
+#include <usylibpp/util/byte_buffer.hpp>
 
 #include <array>
 #include <filesystem>
@@ -1275,6 +1276,150 @@ static void test_capture_pipeline_state() {
     }
 }
 
+static void test_byte_buffer_and_pool() {
+    using usylibpp::ByteBuffer;
+    using usylibpp::ByteBufferPool;
+
+    // 1. Basic allocation, copy, move, resize, span conversion
+    {
+        ByteBuffer b(16u);
+        CHECK(b.size() == 16u && b.capacity() == 16u && !b.empty());
+        for (size_t i = 0; i < b.size(); ++i) b[i] = static_cast<uint8_t>(i + 1u);
+
+        const std::span<const uint8_t> sp{b};
+        CHECK(sp.size() == 16u && sp[0] == 1u && sp[15] == 16u);
+
+        ByteBuffer copy{b};
+        CHECK(copy.size() == 16u && copy[0] == 1u && copy[15] == 16u);
+
+        // resize preserves existing prefix without shrinking capacity
+        copy.resize(32u);
+        CHECK(copy.size() == 32u && copy.capacity() >= 32u);
+        CHECK(copy[0] == 1u && copy[15] == 16u);
+
+        copy.resize(8u);
+        CHECK(copy.size() == 8u && copy.capacity() >= 32u && copy[7] == 8u);
+        copy.shrink_to_fit();
+        CHECK(copy.size() == 8u && copy.capacity() == 8u && copy[7] == 8u);
+
+        ByteBuffer moved{std::move(copy)};
+        CHECK(copy.empty() && copy.data() == nullptr);
+        CHECK(moved.size() == 8u && moved[7] == 8u);
+    }
+
+    // 2. Pool reuse, best-fit matching, trim, and safe destruction after pool expires
+    {
+        auto pool = ByteBufferPool::create(1024u, 2u, 16384u);
+        CHECK(pool->cached_count() == 0u && pool->cached_bytes() == 0u);
+
+        const uint8_t* first_ptr = nullptr;
+        {
+            ByteBuffer b = pool->acquire(4096u);
+            CHECK(b.size() == 4096u && b.capacity() == 4096u);
+            first_ptr = b.data();
+        }
+        CHECK(pool->cached_count() == 1u && pool->cached_bytes() == 4096u);
+
+        // Re-acquiring <= 4096 within best-fit ratio reuses the exact allocation
+        {
+            ByteBuffer b2 = pool->acquire(3072u);
+            CHECK(b2.size() == 3072u && b2.capacity() == 4096u);
+            CHECK(b2.data() == first_ptr);
+            CHECK(pool->cached_count() == 0u);
+        }
+        CHECK(pool->cached_count() == 1u && pool->cached_bytes() == 4096u);
+
+        // Small allocation below min_pooled_bytes does not steal the large pooled buffer
+        {
+            ByteBuffer small_b = pool->acquire(256u);
+            CHECK(small_b.size() == 256u);
+            CHECK(pool->cached_count() == 1u);
+        }
+        CHECK(pool->cached_count() == 1u);
+
+        pool->trim();
+        CHECK(pool->cached_count() == 0u && pool->cached_bytes() == 0u);
+
+        // Buffer outliving the pool frees cleanly without UB
+        ByteBuffer survivor;
+        {
+            auto ephemeral = ByteBufferPool::create(1024u, 2u, 16384u);
+            survivor = ephemeral->acquire(2048u);
+            survivor[0] = 0xABu;
+        }
+        CHECK(survivor.size() == 2048u && survivor[0] == 0xABu);
+    }
+}
+
+static void test_dead_space_and_bgr_conversion() {
+    using namespace capusy;
+
+    // 1. Single monitor covering 100% -> 0 dead rects
+    {
+        const std::array<CaptureRect, 1> mon{{{0, 0, 1920, 1080}}};
+        CHECK(compute_dead_space_rects(1920, 1080, mon).empty());
+    }
+
+    // 2. Two equal-height side-by-side monitors -> 0 dead rects
+    {
+        const std::array<CaptureRect, 2> mons{{{0, 0, 1920, 1080}, {1920, 0, 3840, 1080}}};
+        CHECK(compute_dead_space_rects(3840, 1080, mons).empty());
+    }
+
+    // 3. Mixed-res L-shape (4K left + 1080p top-aligned right) -> single exact dead rect below 1080p monitor
+    {
+        const std::array<CaptureRect, 2> mons{{{0, 0, 3840, 2160}, {3840, 0, 5760, 1080}}};
+        const auto dead = compute_dead_space_rects(5760, 2160, mons);
+        CHECK(dead.size() == 1u);
+        CHECK(dead[0] == (CaptureRect{3840, 1080, 5760, 2160}));
+    }
+
+    // 4. Pixel-exact verification: active monitor pixels stay untouched, dead-space pixels become 0xFF000000
+    {
+        constexpr int W = 10;
+        constexpr int H = 6;
+        std::vector<uint32_t> img(static_cast<size_t>(W) * H, 0x11223344u);
+        // Active monitors: left 4x6, right 6x3 starting at y=1 (leaves top 6x1 and bottom 6x2 dead)
+        const std::array<CaptureRect, 2> mons{{{0, 0, 4, 6}, {4, 1, 10, 4}}};
+        fill_dead_space_opaque_black(reinterpret_cast<uint8_t*>(img.data()), W, H, mons);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const bool active = (x < 4) || (x >= 4 && y >= 1 && y < 4);
+                const uint32_t expected = active ? 0x11223344u : 0xFF000000u;
+                CHECK(img[(static_cast<size_t>(y) * W) + static_cast<size_t>(x)] == expected);
+            }
+        }
+    }
+
+    // 5. Empty covered list fills entire bounding box
+    {
+        const auto dead = compute_dead_space_rects(100, 50, {});
+        CHECK(dead.size() == 1u && dead[0] == (CaptureRect{0, 0, 100, 50}));
+    }
+
+    // 6. BGRA -> 24bpp BGR row conversion across unrolled (4px) + tail pixels + DWORD padding zeroing
+    for (uint32_t w : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 9u}) {
+        std::vector<uint8_t> src(static_cast<size_t>(w) * 4u);
+        for (uint32_t x = 0; x < w; ++x) {
+            src[(x * 4u) + 0u] = static_cast<uint8_t>((x * 13u) + 1u);
+            src[(x * 4u) + 1u] = static_cast<uint8_t>((x * 29u) + 2u);
+            src[(x * 4u) + 2u] = static_cast<uint8_t>((x * 47u) + 3u);
+            src[(x * 4u) + 3u] = 0xFFu;
+        }
+        const uint32_t stride = ((w * 3u) + 3u) & ~3u;
+        std::vector<uint8_t> dst(stride, 0xCCu);
+        convert_bgra_row_to_bgr24(src.data(), dst.data(), w, stride);
+        for (uint32_t x = 0; x < w; ++x) {
+            CHECK(dst[(x * 3u) + 0u] == src[(x * 4u) + 0u]);
+            CHECK(dst[(x * 3u) + 1u] == src[(x * 4u) + 1u]);
+            CHECK(dst[(x * 3u) + 2u] == src[(x * 4u) + 2u]);
+        }
+        for (uint32_t p = w * 3u; p < stride; ++p) {
+            CHECK(dst[p] == 0u);
+        }
+    }
+}
+
 int main() {
     test_startup_logic();
     test_hotkey_collisions();
@@ -1282,6 +1427,8 @@ int main() {
     test_history_selection();
     test_capture_paths_and_formats();
     test_capture_pipeline_state();
+    test_byte_buffer_and_pool();
+    test_dead_space_and_bgr_conversion();
     test_history_search();
     test_update_logic();
     test_ui_primitives();

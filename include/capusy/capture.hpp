@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <optional>
 #include <span>
@@ -38,6 +39,16 @@ struct VirtualCapture {
     RECT bounds{}; // SM_XVIRTUALSCREEN..SM_CXVIRTUALSCREEN
     std::vector<MonitorInfo> monitors;
     ui::Raster raster; // 32bpp BGRA opaque, non-monitor blanks filled solid black (0,0,0,255)
+};
+
+struct VirtualGpuMonitor {
+    MonitorInfo info{};
+    wil::com_ptr<ID3D11Texture2D> texture; // GPU-only B8G8R8A8_UNORM on shared D3D11 device
+};
+
+struct VirtualGpuCapture {
+    RECT bounds{}; // SM_XVIRTUALSCREEN..SM_CXVIRTUALSCREEN
+    std::vector<VirtualGpuMonitor> monitors;
 };
 
 /// Pure snap candidate rectangle (in virtual-screen physical pixels).
@@ -313,7 +324,9 @@ inline SnapTargets enumerate_snap_targets(const std::vector<MonitorInfo>& monito
 /// Any dead space / blank gaps outside monitors are guaranteed filled with solid opaque black (0, 0, 0, 255).
 /// Passing an existing multithread-protected `shared_d3d` avoids creating a temporary D3D11 device.
 inline std::optional<VirtualCapture> capture_virtual_screen(bool include_cursor = false,
-                                                            ID3D11Device* shared_d3d = nullptr) {
+                                                            ID3D11Device* shared_d3d = nullptr,
+                                                            WgcStagingCache* staging_cache = nullptr,
+                                                            ui::ByteBufferPool* buffer_pool = nullptr) {
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -333,7 +346,7 @@ inline std::optional<VirtualCapture> capture_virtual_screen(bool include_cursor 
     if (wgc_mons.empty()) return std::nullopt;
 
     const RECT bounds{.left = vx, .top = vy, .right = vx + vw, .bottom = vy + vh};
-    auto raster = wgc_capture_monitors_to_raster(wgc_mons, bounds, include_cursor, shared_d3d);
+    auto raster = wgc_capture_monitors_to_raster(wgc_mons, bounds, include_cursor, shared_d3d, staging_cache, buffer_pool);
     if (!raster) return std::nullopt;
 
     VirtualCapture out;
@@ -343,9 +356,51 @@ inline std::optional<VirtualCapture> capture_virtual_screen(bool include_cursor 
     return out;
 }
 
+/// Captures all monitors directly into GPU-only `ID3D11Texture2D` surfaces on `shared_d3d`
+/// without any CPU readback or dead-space allocation (for `RegionOverlay` freezeframes).
+inline std::optional<VirtualGpuCapture> capture_virtual_screen_gpu(bool include_cursor,
+                                                                   ID3D11Device* shared_d3d) {
+    if (!shared_d3d) return std::nullopt;
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) return std::nullopt;
+
+    const auto monitors = enumerate_monitors();
+    if (monitors.empty()) return std::nullopt;
+
+    std::vector<WgcMonitorRect> wgc_mons;
+    wgc_mons.reserve(monitors.size());
+    for (const MonitorInfo& m : monitors) {
+        if (m.hmon && m.rect.right > m.rect.left && m.rect.bottom > m.rect.top) {
+            wgc_mons.push_back(WgcMonitorRect{.hmon = m.hmon, .rect = m.rect});
+        }
+    }
+    if (wgc_mons.empty()) return std::nullopt;
+
+    auto frames = wgc_capture_monitors_to_gpu(wgc_mons, include_cursor, shared_d3d);
+    if (!frames || frames->empty()) return std::nullopt;
+
+    VirtualGpuCapture out;
+    out.bounds = RECT{.left = vx, .top = vy, .right = vx + vw, .bottom = vy + vh};
+    out.monitors.reserve(frames->size());
+    for (auto& f : *frames) {
+        for (const MonitorInfo& mi : monitors) {
+            if (mi.hmon == f.hmon) {
+                out.monitors.push_back(VirtualGpuMonitor{.info = mi, .texture = std::move(f.texture)});
+                break;
+            }
+        }
+    }
+    if (out.monitors.empty()) return std::nullopt;
+    return out;
+}
+
 /// Crops a sub-rectangle `crop_rect` (in virtual-screen coordinates) out of `cap`.
-/// Areas outside `cap.bounds` remain opaque black.
-inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap, RECT crop_rect) {
+/// Areas outside `cap.bounds` are filled with opaque black; every pixel is written once.
+inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap, RECT crop_rect,
+                                                      ui::ByteBufferPool* buffer_pool = nullptr) {
     const int cw = crop_rect.right - crop_rect.left;
     const int ch = crop_rect.bottom - crop_rect.top;
     if (cw <= 0 || ch <= 0 || cap.raster.pixels.empty()) return std::nullopt;
@@ -354,17 +409,17 @@ inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap,
     out.w = static_cast<UINT>(cw);
     out.h = static_cast<UINT>(ch);
     const size_t pixel_count = static_cast<size_t>(cw) * static_cast<size_t>(ch);
-    out.pixels.resize(pixel_count * 4u);
+    const size_t total_bytes = pixel_count * 4u;
+    out.pixels = buffer_pool ? buffer_pool->acquire(total_bytes) : ui::ByteBuffer(total_bytes);
 
     const RECT isect = rect_intersect(crop_rect, cap.bounds);
     const bool fully_covered = rect_valid(isect) &&
                                isect.left == crop_rect.left && isect.top == crop_rect.top &&
                                isect.right == crop_rect.right && isect.bottom == crop_rect.bottom;
-    if (!fully_covered) {
-        auto* dst32 = reinterpret_cast<uint32_t*>(out.pixels.data());
-        std::fill(dst32, dst32 + pixel_count, 0xFF000000u);
+    if (!rect_valid(isect)) {
+        fill_dead_space_opaque_black(out.pixels.data(), cw, ch, {});
+        return out;
     }
-    if (!rect_valid(isect)) return out;
 
     const int copy_w = isect.right - isect.left;
     const int copy_h = isect.bottom - isect.top;
@@ -384,6 +439,12 @@ inline std::optional<ui::Raster> crop_virtual_capture(const VirtualCapture& cap,
             const uint8_t* src = cap.raster.pixels.data() + (static_cast<size_t>(src_y0 + y) * src_stride) + (static_cast<size_t>(src_x0) * 4u);
             uint8_t* dst = out.pixels.data() + (static_cast<size_t>(dst_y0 + y) * dst_stride) + (static_cast<size_t>(dst_x0) * 4u);
             std::memcpy(dst, src, row_bytes);
+        }
+        if (!fully_covered) {
+            const std::array<CaptureRect, 1> covered{{
+                CaptureRect{.left = dst_x0, .top = dst_y0, .right = dst_x0 + copy_w, .bottom = dst_y0 + copy_h},
+            },};
+            fill_dead_space_opaque_black(out.pixels.data(), cw, ch, covered);
         }
     }
     return out;
@@ -496,12 +557,26 @@ public:
         if (cb == 0) return S_OK;
         if (cb > MAX_BYTES || pos_ > MAX_BYTES - cb) return STG_E_MEDIUMFULL;
         const size_t end_pos = pos_ + cb;
+        const auto* src = static_cast<const uint8_t*>(pv);
         try {
-            if (end_pos > buf_.size()) buf_.resize(end_pos);
+            if (pos_ == buf_.size()) {
+                // Fast path: sequential append avoids zero-initializing newly grown bytes before memcpy.
+                buf_.insert(buf_.end(), src, src + cb);
+            } else if (end_pos <= buf_.size()) {
+                std::memcpy(buf_.data() + pos_, src, cb);
+            } else {
+                const size_t overwrite = (pos_ < buf_.size()) ? (buf_.size() - pos_) : 0u;
+                if (overwrite > 0u) {
+                    std::memcpy(buf_.data() + pos_, src, overwrite);
+                }
+                if (pos_ > buf_.size()) {
+                    buf_.resize(pos_, 0u);
+                }
+                buf_.insert(buf_.end(), src + overwrite, src + cb);
+            }
         } catch (...) {
             return E_OUTOFMEMORY;
         }
-        std::memcpy(buf_.data() + pos_, pv, cb);
         pos_ = end_pos;
         if (pcbWritten) *pcbWritten = cb;
         return S_OK;
@@ -574,13 +649,17 @@ private:
 
 } // namespace detail
 
-/// Encodes a 32bpp BGRA raster into an in-memory byte buffer via WIC (PNG, JPEG, BMP, TIFF),
-/// without touching the filesystem. Uses fast `WICPngFilterSub` for PNG and encodes directly
-/// into a pre-reserved `VectorStream` so zero intermediate `HGLOBAL` copies occur.
+/// Encodes an opaque 32bpp BGRA raster into an in-memory byte buffer via WIC (PNG, JPEG, BMP, TIFF),
+/// without touching the filesystem. Streams 24bpp BGR in L2-cache-friendly strips via `WritePixels()`
+/// (eliminating full-frame `CreateBitmapFromMemory` copies and 33% redundant opaque alpha bytes)
+/// directly into a pre-reserved `VectorStream`.
 [[nodiscard]] inline std::optional<std::vector<uint8_t>> encode_raster_image(
     const ui::Raster& raster, ImageFormat format = ImageFormat::Png,
-    int quality = 90, IWICImagingFactory* shared_wic = nullptr) {
-    if (raster.w == 0 || raster.h == 0 || raster.pixels.size() < static_cast<size_t>(raster.w) * raster.h * 4u) {
+    int quality = 90, IWICImagingFactory* shared_wic = nullptr,
+    ui::ByteBuffer* scratch = nullptr) {
+    if (raster.w == 0u || raster.h == 0u ||
+        raster.w > ((std::numeric_limits<UINT>::max() - 3u) / 4u) ||
+        raster.pixels.size() < static_cast<size_t>(raster.w) * raster.h * 4u) {
         return std::nullopt;
     }
     wil::com_ptr<IWICImagingFactory> owned_wic;
@@ -600,10 +679,11 @@ private:
         case ImageFormat::Tiff: container = GUID_ContainerFormatTiff; break;
     }
 
-    const size_t raw_bytes = static_cast<size_t>(raster.w) * raster.h * 4u;
+    const UINT bgr_stride = ((raster.w * 3u) + 3u) & ~3u;
+    const size_t raw_bgr_bytes = static_cast<size_t>(bgr_stride) * raster.h;
     const size_t est_reserve = (format == ImageFormat::Bmp)
-        ? (raw_bytes + 128u)
-        : std::clamp<size_t>(raw_bytes / 8u, 64ull << 10u, 8ull << 20u);
+        ? (raw_bgr_bytes + 128u)
+        : std::clamp<size_t>(raw_bgr_bytes / 6u, 64ull << 10u, 8ull << 20u);
     wil::com_ptr<detail::VectorStream> mem_stream;
     mem_stream.attach(new (std::nothrow) detail::VectorStream(est_reserve));
     if (!mem_stream) return std::nullopt;
@@ -651,22 +731,46 @@ private:
     if (FAILED(frame->Initialize(props.get()))) return std::nullopt;
     if (FAILED(frame->SetSize(raster.w, raster.h))) return std::nullopt;
 
-    const WICPixelFormatGUID desired = (format == ImageFormat::Jpeg) ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
-    WICPixelFormatGUID negotiated = desired;
+    // All capusy screenshots are 100% opaque, so 24bpp BGR avoids encoding 33% redundant alpha bytes
+    // across PNG, JPEG, BMP, and TIFF.
+    WICPixelFormatGUID negotiated = GUID_WICPixelFormat24bppBGR;
     if (FAILED(frame->SetPixelFormat(&negotiated))) return std::nullopt;
 
-    const UINT stride = raster.w * 4u;
-    const UINT buf_size = static_cast<UINT>(static_cast<size_t>(stride) * raster.h);
+    const size_t src_stride = static_cast<size_t>(raster.w) * 4u;
 
-    if (negotiated == GUID_WICPixelFormat32bppBGRA) {
-        // Direct zero-copy write for 32bpp BGRA encoders (PNG, BMP, TIFF).
-        if (FAILED(frame->WritePixels(raster.h, stride, buf_size, const_cast<BYTE*>(raster.pixels.data())))) {
+    if (negotiated == GUID_WICPixelFormat24bppBGR) {
+        // Stream L2-cache-friendly strips (<= 256 KiB, up to 64 rows) through a small reusable scratch buffer.
+        constexpr size_t TARGET_STRIP_BYTES = 256ull << 10u;
+        const auto max_rows_for_budget = static_cast<UINT>(std::max<size_t>(1u, TARGET_STRIP_BYTES / bgr_stride));
+        const UINT strip_rows = std::min<UINT>({raster.h, 64u, max_rows_for_budget});
+
+        ui::ByteBuffer local_scratch;
+        ui::ByteBuffer& strip_buf = scratch ? *scratch : local_scratch;
+        strip_buf.resize_for_overwrite(static_cast<size_t>(strip_rows) * bgr_stride);
+
+        for (UINT y = 0; y < raster.h; y += strip_rows) {
+            const UINT rows = std::min<UINT>(strip_rows, raster.h - y);
+            for (UINT r = 0; r < rows; ++r) {
+                const uint8_t* src_row = raster.pixels.data() + (static_cast<size_t>(y + r) * src_stride);
+                uint8_t* dst_row = strip_buf.data() + (static_cast<size_t>(r) * bgr_stride);
+                convert_bgra_row_to_bgr24(src_row, dst_row, raster.w, bgr_stride);
+            }
+            const UINT strip_bytes = rows * bgr_stride;
+            if (FAILED(frame->WritePixels(rows, bgr_stride, strip_bytes, strip_buf.data()))) {
+                return std::nullopt;
+            }
+        }
+    } else if (negotiated == GUID_WICPixelFormat32bppBGRA) {
+        const UINT stride32 = raster.w * 4u;
+        const UINT buf_size32 = static_cast<UINT>(static_cast<size_t>(stride32) * raster.h);
+        if (FAILED(frame->WritePixels(raster.h, stride32, buf_size32, const_cast<BYTE*>(raster.pixels.data())))) {
             return std::nullopt;
         }
     } else {
-        // Convert on-the-fly from 32bpp BGRA to the encoder's negotiated format (e.g., 24bpp BGR for JPEG).
+        const UINT stride32 = raster.w * 4u;
+        const UINT buf_size32 = static_cast<UINT>(static_cast<size_t>(stride32) * raster.h);
         wil::com_ptr<IWICBitmap> src_bmp;
-        if (FAILED(wic->CreateBitmapFromMemory(raster.w, raster.h, GUID_WICPixelFormat32bppBGRA, stride, buf_size,
+        if (FAILED(wic->CreateBitmapFromMemory(raster.w, raster.h, GUID_WICPixelFormat32bppBGRA, stride32, buf_size32,
                                                const_cast<BYTE*>(raster.pixels.data()), &src_bmp))) {
             return std::nullopt;
         }

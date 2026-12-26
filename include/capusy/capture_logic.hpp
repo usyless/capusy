@@ -2,6 +2,7 @@
 
 #include "string_helpers.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -330,5 +331,144 @@ private:
     bool disk_done_ = false;
     bool disk_ok_ = false;
 };
+
+/// Integer pixel rectangle in local `[0, width) x [0, height)` coordinates.
+struct CaptureRect {
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return right <= left || bottom <= top;
+    }
+
+    constexpr bool operator==(const CaptureRect&) const noexcept = default;
+};
+
+/// Decomposes the uncovered dead-space inside `[0, width) x [0, height)` into non-overlapping
+/// axis-aligned rectangles using horizontal band sweeping. Every pixel in `[0, width) x [0, height)`
+/// not covered by `covered` belongs to exactly one returned rectangle.
+[[nodiscard]] inline std::vector<CaptureRect> compute_dead_space_rects(
+    int width, int height, std::span<const CaptureRect> covered) {
+    std::vector<CaptureRect> dead;
+    if (width <= 0 || height <= 0) return dead;
+
+    std::vector<CaptureRect> clamped;
+    clamped.reserve(covered.size());
+    for (const CaptureRect& r : covered) {
+        const CaptureRect c{
+            .left = std::clamp(r.left, 0, width),
+            .top = std::clamp(r.top, 0, height),
+            .right = std::clamp(r.right, 0, width),
+            .bottom = std::clamp(r.bottom, 0, height),
+        };
+        if (!c.empty()) {
+            // Fast path: a single rectangle covers the entire bounding box.
+            if (c.left == 0 && c.top == 0 && c.right == width && c.bottom == height) {
+                return dead;
+            }
+            clamped.push_back(c);
+        }
+    }
+
+    if (clamped.empty()) {
+        dead.push_back(CaptureRect{.left = 0, .top = 0, .right = width, .bottom = height});
+        return dead;
+    }
+
+    std::vector<int> ys;
+    ys.reserve((clamped.size() * 2u) + 2u);
+    ys.push_back(0);
+    ys.push_back(height);
+    for (const CaptureRect& c : clamped) {
+        ys.push_back(c.top);
+        ys.push_back(c.bottom);
+    }
+    std::ranges::sort(ys);
+    const auto [u_first, u_last] = std::ranges::unique(ys);
+    ys.erase(u_first, u_last);
+
+    std::vector<std::pair<int, int>> spans;
+    spans.reserve(clamped.size());
+
+    for (size_t yi = 0; yi + 1u < ys.size(); ++yi) {
+        const int y0 = ys[yi];
+        const int y1 = ys[yi + 1u];
+        if (y1 <= y0) continue;
+
+        spans.clear();
+        for (const CaptureRect& c : clamped) {
+            if (c.top <= y0 && c.bottom >= y1) {
+                spans.emplace_back(c.left, c.right);
+            }
+        }
+        if (spans.empty()) {
+            dead.push_back(CaptureRect{.left = 0, .top = y0, .right = width, .bottom = y1});
+            continue;
+        }
+        std::ranges::sort(spans);
+        int cur_x = 0;
+        for (const auto& [rx0, rx1] : spans) {
+            if (rx0 > cur_x) {
+                dead.push_back(CaptureRect{.left = cur_x, .top = y0, .right = rx0, .bottom = y1});
+            }
+            cur_x = std::max(rx1, cur_x);
+        }
+        if (cur_x < width) {
+            dead.push_back(CaptureRect{.left = cur_x, .top = y0, .right = width, .bottom = y1});
+        }
+    }
+    return dead;
+}
+
+/// Fills only the dead-space rectangles inside a 32bpp BGRA image (`width x height`) with opaque black (`0xFF000000`).
+inline void fill_dead_space_opaque_black(uint8_t* pixels, int width, int height,
+                                         std::span<const CaptureRect> covered) {
+    if (!pixels || width <= 0 || height <= 0) return;
+    const std::vector<CaptureRect> dead = compute_dead_space_rects(width, height, covered);
+    if (dead.empty()) return;
+
+    auto* px32 = reinterpret_cast<uint32_t*>(pixels);
+    const auto w_stride = static_cast<size_t>(width);
+    for (const CaptureRect& r : dead) {
+        if (r.left == 0 && r.right == width) {
+            const size_t start = static_cast<size_t>(r.top) * w_stride;
+            const size_t count = static_cast<size_t>(r.bottom - r.top) * w_stride;
+            std::fill(px32 + start, px32 + start + count, 0xFF000000u);
+        } else {
+            const auto span_w = static_cast<size_t>(r.right - r.left);
+            for (int y = r.top; y < r.bottom; ++y) {
+                uint32_t* row = px32 + (static_cast<size_t>(y) * w_stride) + static_cast<size_t>(r.left);
+                std::fill(row, row + span_w, 0xFF000000u);
+            }
+        }
+    }
+}
+
+/// Converts one scanline of 32bpp BGRA pixels to 24bpp BGR, zeroing any trailing row-stride padding bytes.
+inline void convert_bgra_row_to_bgr24(const uint8_t* src_bgra, uint8_t* dst_bgr,
+                                      uint32_t width, uint32_t dst_stride) noexcept {
+    uint32_t x = 0;
+    for (; x + 4u <= width; x += 4u) {
+        const uint8_t* s = src_bgra + (static_cast<size_t>(x) * 4u);
+        uint8_t* d = dst_bgr + (static_cast<size_t>(x) * 3u);
+        d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+        d[3] = s[4]; d[4] = s[5]; d[5] = s[6];
+        d[6] = s[8]; d[7] = s[9]; d[8] = s[10];
+        d[9] = s[12]; d[10] = s[13]; d[11] = s[14];
+    }
+    for (; x < width; ++x) {
+        const uint8_t* s = src_bgra + (static_cast<size_t>(x) * 4u);
+        uint8_t* d = dst_bgr + (static_cast<size_t>(x) * 3u);
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+    }
+    const uint32_t used = width * 3u;
+    for (uint32_t p = used; p < dst_stride; ++p) {
+        dst_bgr[p] = 0u;
+    }
+}
 
 } // namespace capusy

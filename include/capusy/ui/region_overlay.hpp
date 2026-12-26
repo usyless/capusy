@@ -296,21 +296,28 @@ public:
                                   sh_.settings.record_freeze_frame;
         foreground_info_ = (mode_ == OverlayMode::ColorPicker) ? WindowInfo{} : foreground_window_info();
         std::vector<MonitorInfo> cap_monitors;
+        std::vector<wil::com_ptr<ID3D11Texture2D>> gpu_textures;
         if (freeze_frame) {
             const bool snap_cursor = (mode_ == OverlayMode::Screenshot) ? include_cursor : false;
-            auto cap = capture_virtual_screen(snap_cursor, sh_.gfx.d3d());
-            if (!cap || cap->monitors.empty()) {
+            auto gpu_cap = capture_virtual_screen_gpu(snap_cursor, sh_.gfx.d3d());
+            if (!gpu_cap || gpu_cap->monitors.empty()) {
                 if (sh_.on_visibility_changed) sh_.on_visibility_changed();
                 return false;
             }
             if (mode_ == OverlayMode::RecordMonitor) {
-                std::ranges::sort(cap->monitors, [](const MonitorInfo& a, const MonitorInfo& b) noexcept {
-                    if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
-                    return a.rect.top < b.rect.top;
+                std::ranges::sort(gpu_cap->monitors, [](const VirtualGpuMonitor& a, const VirtualGpuMonitor& b) noexcept {
+                    if (a.info.rect.left != b.info.rect.left) return a.info.rect.left < b.info.rect.left;
+                    return a.info.rect.top < b.info.rect.top;
                 });
             }
-            cap_monitors = cap->monitors;
-            capture_ = std::move(*cap);
+            cap_monitors.reserve(gpu_cap->monitors.size());
+            gpu_textures.reserve(gpu_cap->monitors.size());
+            for (auto& gm : gpu_cap->monitors) {
+                cap_monitors.push_back(gm.info);
+                gpu_textures.push_back(std::move(gm.texture));
+            }
+            virtual_bounds_ = gpu_cap->bounds;
+            has_frozen_frame_ = true;
         } else {
             cap_monitors = enumerate_monitors();
             if (cap_monitors.empty()) {
@@ -323,7 +330,15 @@ public:
                     return a.rect.top < b.rect.top;
                 });
             }
-            capture_.reset();
+            const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            virtual_bounds_ = RECT{
+                .left = vx,
+                .top = vy,
+                .right = vx + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                .bottom = vy + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            };
+            has_frozen_frame_ = false;
         }
         snaps_ = need_snaps ? enumerate_snap_targets(cap_monitors) : SnapTargets{};
         ensure_stroke_style();
@@ -389,7 +404,8 @@ public:
         // 2. Create one native-DPI overlay HWND per physical monitor!
         HWND primary_or_cursor_hwnd = nullptr;
         monitors_.reserve(cap_monitors.size());
-        for (const MonitorInfo& mi : cap_monitors) {
+        for (size_t mi_idx = 0; mi_idx < cap_monitors.size(); ++mi_idx) {
+            const MonitorInfo& mi = cap_monitors[mi_idx];
             const int mw = mi.rect.right - mi.rect.left;
             const int mh = mi.rect.bottom - mi.rect.top;
             if (mw <= 0 || mh <= 0) continue;
@@ -406,7 +422,7 @@ public:
             // Hardware Independent Flip. For live-desktop transparent overlays, use a 3-buffer
             // `FLIP_DISCARD` DirectComposition swapchain so DWM can drop superseded frames instead
             // of stalling sequentially behind transient static overlays (e.g. OS notifications).
-            const bool opaque_overlay = freeze_frame && capture_.has_value();
+            const bool opaque_overlay = freeze_frame && has_frozen_frame_;
             const DWORD ex_style = opaque_overlay
                 ? (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
                 : (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP);
@@ -436,10 +452,15 @@ public:
                 cancel();
                 return false;
             }
-            // Upload this monitor's slice of the frozen virtual capture as a native D2D bitmap when freeze-framing!
-            if (capture_ && !upload_monitor_slice(mw_ref)) {
-                cancel();
-                return false;
+            // Bind this monitor's GPU-only WGC texture directly as a zero-copy D2D bitmap (no CPU round-trip).
+            if (has_frozen_frame_) {
+                if (mi_idx < gpu_textures.size()) {
+                    mw_ref.frozen_tex = std::move(gpu_textures[mi_idx]);
+                }
+                if (!bind_monitor_frozen_bitmap(mw_ref)) {
+                    cancel();
+                    return false;
+                }
             }
             if (!primary_or_cursor_hwnd || rect_contains_pt(mi.rect, cur)) {
                 primary_or_cursor_hwnd = mw_ref.hwnd;
@@ -472,7 +493,7 @@ public:
             UnregisterHotKey(esc_hotkey_hwnd_, HOTKEY_ESCAPE);
             esc_hotkey_hwnd_ = nullptr;
         }
-        if (monitors_.empty() && !capture_) return;
+        if (monitors_.empty() && !has_frozen_frame_) return;
         const bool was_active = !monitors_.empty();
         if (GetCapture() != nullptr) {
             for (const auto& m : monitors_) {
@@ -487,7 +508,9 @@ public:
                 KillTimer(m->hwnd, TIMER_TOOLTIP);
                 KillTimer(m->hwnd, TIMER_TOOLTIP_ANIM);
             }
+            m->frozen_bmp_px.reset();
             m->frozen_bmp.reset();
+            m->frozen_tex.reset();
             m->target.release();
             if (m->hwnd) {
                 DestroyWindow(m->hwnd);
@@ -497,7 +520,11 @@ public:
         tooltip_.clear(nullptr, 0, false);
         tooltip_hwnd_ = nullptr;
         decltype(monitors_){}.swap(monitors_);
-        capture_.reset();
+        has_frozen_frame_ = false;
+        virtual_bounds_ = {};
+        loupe_staging_.reset();
+        loupe_tile_rect_ = {};
+        std::vector<uint8_t>{}.swap(loupe_tile_);
         snaps_ = {};
         foreground_info_ = {};
         decltype(annotations_){}.swap(annotations_);
@@ -545,6 +572,9 @@ public:
         picker_hue_bmp_.reset();
         picker_bmp_dc_ = nullptr;
         picker_sv_bmp_h_ = -1.0f;
+        loupe_staging_.reset();
+        loupe_tile_rect_ = {};
+        loupe_tile_.clear();
         if (active()) {
             cancel();
         }
@@ -626,7 +656,9 @@ private:
         int64_t last_present_qpc = 0;
         HWND hwnd = nullptr;
         WindowTarget target;
+        wil::com_ptr<ID3D11Texture2D> frozen_tex;
         wil::com_ptr<ID2D1Bitmap1> frozen_bmp;
+        wil::com_ptr<ID2D1Bitmap1> frozen_bmp_px; // zero-copy 96-DPI view for 1:1 physical pixel draws (loupe / export)
         std::vector<Hit> hits;
         std::vector<Hit> scratch_hits;
         bool full_dirty = true;
@@ -680,26 +712,34 @@ private:
         }
     }
 
-    bool upload_monitor_slice(MonitorWindow& mw) noexcept {
-        if (!capture_ || !mw.target.dc()) return false;
-        const int mw_px = mw.info.rect.right - mw.info.rect.left;
-        const int mh_px = mw.info.rect.bottom - mw.info.rect.top;
-        const int ox = mw.info.rect.left - capture_->bounds.left;
-        const int oy = mw.info.rect.top - capture_->bounds.top;
-        if (ox < 0 || oy < 0 || ox + mw_px > static_cast<int>(capture_->raster.w) ||
-            oy + mh_px > static_cast<int>(capture_->raster.h)) {
-            return false;
-        }
-        const size_t full_stride = static_cast<size_t>(capture_->raster.w) * 4u;
-        const uint8_t* start_ptr = capture_->raster.pixels.data() + (static_cast<size_t>(oy) * full_stride) + (static_cast<size_t>(ox) * 4u);
+    bool bind_monitor_frozen_bitmap(MonitorWindow& mw) noexcept {
+        if (!mw.frozen_tex || !mw.target.dc()) return false;
+        const auto dxgi_surf = mw.frozen_tex.try_query<IDXGISurface>();
+        if (!dxgi_surf) return false;
+
         const float dpi = mw.target.dpi();
-        const auto props = D2D1::BitmapProperties1(
+        const auto display_props = D2D1::BitmapProperties1(
             D2D1_BITMAP_OPTIONS_NONE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
             dpi, dpi);
-        return SUCCEEDED(mw.target.dc()->CreateBitmap(
-            D2D1::SizeU(static_cast<UINT>(mw_px), static_cast<UINT>(mh_px)),
-            start_ptr, static_cast<UINT32>(full_stride), &props, &mw.frozen_bmp));
+        if (FAILED(mw.target.dc()->CreateBitmapFromDxgiSurface(dxgi_surf.get(), &display_props, &mw.frozen_bmp)) || !mw.frozen_bmp) {
+            return false;
+        }
+
+        if (mode_ != OverlayMode::RecordMonitor) {
+            const auto px_props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                96.0f, 96.0f);
+            if (FAILED(mw.target.dc()->CreateBitmapFromDxgiSurface(dxgi_surf.get(), &px_props, &mw.frozen_bmp_px)) || !mw.frozen_bmp_px) {
+                mw.frozen_bmp.reset();
+                return false;
+            }
+        } else {
+            // RecordMonitor never samples pixels or exports a cropped raster; keep only the display bitmap.
+            mw.frozen_tex.reset();
+        }
+        return true;
     }
 
     [[nodiscard]] size_t toolbar_monitor_index() const noexcept {
@@ -840,7 +880,7 @@ private:
     }
 
     [[nodiscard]] bool should_show_loupe(const MonitorWindow& mw) const noexcept {
-        if (!capture_) return false;
+        if (!has_frozen_frame_) return false;
         if (!rect_contains_pt(mw.info.rect, cursor_vpt_)) return false;
         if (mode_ == OverlayMode::ColorPicker) return true;
         if (mode_ == OverlayMode::Screenshot && annotation_dropper_active_ &&
@@ -1225,6 +1265,11 @@ private:
             }
         } else {
             mw.pending_dirty.clear();
+        }
+
+        // Warm the tiny 64x64 CPU pixel tile outside D2D BeginDraw/EndDraw when the loupe will render.
+        if (should_show_loupe(mw)) {
+            ensure_loupe_tile_cached(cursor_vpt_);
         }
 
         const bool ok = mw.target.render_frame(request_full, mw.pending_dirty, present_mode,
@@ -1933,12 +1978,81 @@ private:
     // Color Picker Popover & Magnified Screen Color Loupe
     // ------------------------------------------------------------------------------------------
 
+    void ensure_loupe_tile_cached(POINT vpt) const noexcept {
+        if (!has_frozen_frame_) return;
+        if (rect_valid(loupe_tile_rect_) && rect_contains_pt(loupe_tile_rect_, vpt)) return;
+
+        const MonitorWindow* mon = nullptr;
+        for (const auto& m : monitors_) {
+            if (m->frozen_tex && rect_contains_pt(m->info.rect, vpt)) {
+                mon = m.get();
+                break;
+            }
+        }
+        if (!mon) return;
+
+        ID3D11Device* d3d = sh_.gfx.d3d();
+        ID3D11DeviceContext* ctx = sh_.gfx.d3d_context();
+        if (!d3d || !ctx) return;
+
+        if (!loupe_staging_) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = LOUPE_TILE_SIZE;
+            sd.Height = LOUPE_TILE_SIZE;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(d3d->CreateTexture2D(&sd, nullptr, &loupe_staging_)) || !loupe_staging_) return;
+        }
+
+        const LONG half_tile = static_cast<LONG>(LOUPE_TILE_SIZE / 2u);
+        const RECT tile_rect{
+            .left = std::max(mon->info.rect.left, vpt.x - half_tile),
+            .top = std::max(mon->info.rect.top, vpt.y - half_tile),
+            .right = std::min(mon->info.rect.right, vpt.x + half_tile),
+            .bottom = std::min(mon->info.rect.bottom, vpt.y + half_tile),
+        };
+        if (!rect_valid(tile_rect)) return;
+
+        const auto tw = static_cast<UINT>(tile_rect.right - tile_rect.left);
+        const auto th = static_cast<UINT>(tile_rect.bottom - tile_rect.top);
+        const auto sx = static_cast<UINT>(tile_rect.left - mon->info.rect.left);
+        const auto sy = static_cast<UINT>(tile_rect.top - mon->info.rect.top);
+        const D3D11_BOX box{.left = sx, .top = sy, .front = 0, .right = sx + tw, .bottom = sy + th, .back = 1};
+        ctx->CopySubresourceRegion(loupe_staging_.get(), 0, 0, 0, 0, mon->frozen_tex.get(), 0, &box);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(loupe_staging_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return;
+        try {
+            const size_t row_bytes = static_cast<size_t>(tw) * 4u;
+            loupe_tile_.resize(row_bytes * th);
+            const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+            for (UINT y = 0; y < th; ++y) {
+                std::memcpy(loupe_tile_.data() + (static_cast<size_t>(y) * row_bytes),
+                            src_base + (static_cast<size_t>(y) * mapped.RowPitch),
+                            row_bytes);
+            }
+            loupe_tile_rect_ = tile_rect;
+        } catch (...) {
+            loupe_tile_rect_ = {};
+        }
+        ctx->Unmap(loupe_staging_.get(), 0);
+    }
+
     [[nodiscard]] Rgb8 sample_screen_rgb(POINT vpt) const noexcept {
-        if (!capture_) return {};
-        const int rx = vpt.x - capture_->bounds.left;
-        const int ry = vpt.y - capture_->bounds.top;
-        if (const auto c = sample_bgra_pixel(capture_->raster.pixels, capture_->raster.w, capture_->raster.h, rx, ry)) {
-            return *c;
+        if (!has_frozen_frame_) return {};
+        ensure_loupe_tile_cached(vpt);
+        if (rect_valid(loupe_tile_rect_) && rect_contains_pt(loupe_tile_rect_, vpt)) {
+            const auto tw = static_cast<uint32_t>(loupe_tile_rect_.right - loupe_tile_rect_.left);
+            const auto th = static_cast<uint32_t>(loupe_tile_rect_.bottom - loupe_tile_rect_.top);
+            const int rx = vpt.x - loupe_tile_rect_.left;
+            const int ry = vpt.y - loupe_tile_rect_.top;
+            if (const auto c = sample_bgra_pixel(loupe_tile_, tw, th, rx, ry)) {
+                return *c;
+            }
         }
         return {};
     }
@@ -2136,13 +2250,30 @@ private:
 
         const float gx0 = lx + pad;
         const float gy0 = ly + pad;
-        for (int dy = -half; dy <= half; ++dy) {
-            for (int dx = -half; dx <= half; ++dx) {
-                const Rgb8 c = sample_screen_rgb({.x = cursor_vpt_.x + dx, .y = cursor_vpt_.y + dy});
-                const float x0 = gx0 + (static_cast<float>(dx + half) * cell);
-                const float y0 = gy0 + (static_cast<float>(dy + half) * cell);
-                cv.fill(D2D1::RectF(x0, y0, x0 + cell, y0 + cell), hex(rgb_to_u32(c)));
-            }
+        // Draw the 13x13 zoomed pixel neighborhood directly from each monitor's GPU frozen texture
+        // (1 nearest-neighbor GPU DrawBitmap per overlapping monitor, zero full-desktop CPU readback).
+        cv.fill(rect(gx0, gy0, grid_sz, grid_sz), hex(0x000000));
+        const RECT loupe_vrect{
+            .left = cursor_vpt_.x - half,
+            .top = cursor_vpt_.y - half,
+            .right = cursor_vpt_.x + half + 1,
+            .bottom = cursor_vpt_.y + half + 1,
+        };
+        for (const auto& m : monitors_) {
+            if (!m->frozen_bmp_px) continue;
+            const RECT isect = rect_intersect(loupe_vrect, m->info.rect);
+            if (!rect_valid(isect)) continue;
+            const D2D1_RECT_F src_r = D2D1::RectF(
+                static_cast<float>(isect.left - m->info.rect.left),
+                static_cast<float>(isect.top - m->info.rect.top),
+                static_cast<float>(isect.right - m->info.rect.left),
+                static_cast<float>(isect.bottom - m->info.rect.top));
+            const D2D1_RECT_F dst_r = D2D1::RectF(
+                gx0 + (static_cast<float>(isect.left - loupe_vrect.left) * cell),
+                gy0 + (static_cast<float>(isect.top - loupe_vrect.top) * cell),
+                gx0 + (static_cast<float>(isect.right - loupe_vrect.left) * cell),
+                gy0 + (static_cast<float>(isect.bottom - loupe_vrect.top) * cell));
+            cv.dc()->DrawBitmap(m->frozen_bmp_px.get(), dst_r, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src_r);
         }
 
         // Subtle pixel grid lines
@@ -2190,9 +2321,9 @@ private:
     }
 
     void nudge_cursor(int dx, int dy) {
-        if (!capture_) return;
-        const LONG nx = std::clamp<LONG>(cursor_vpt_.x + dx, capture_->bounds.left, capture_->bounds.right - 1);
-        const LONG ny = std::clamp<LONG>(cursor_vpt_.y + dy, capture_->bounds.top, capture_->bounds.bottom - 1);
+        if (!has_frozen_frame_ || !rect_valid(virtual_bounds_)) return;
+        const LONG nx = std::clamp<LONG>(cursor_vpt_.x + dx, virtual_bounds_.left, virtual_bounds_.right - 1);
+        const LONG ny = std::clamp<LONG>(cursor_vpt_.y + dy, virtual_bounds_.top, virtual_bounds_.bottom - 1);
         cursor_vpt_ = {.x = nx, .y = ny};
         SetCursorPos(nx, ny);
         schedule_loupe_monitors();
@@ -2202,43 +2333,128 @@ private:
     // Export cropped region + annotations at 1:1 native physical resolution
     // ------------------------------------------------------------------------------------------
 
-    std::optional<Raster> compose_final_raster() {
-        if (!capture_ || !has_selection_ || !rect_valid(selection_)) return std::nullopt;
-        // Fast path: full-bounds capture with no annotations moves the frozen buffer with 0 allocs / 0 copies.
-        if (annotations_.empty() &&
-            selection_.left == capture_->bounds.left && selection_.top == capture_->bounds.top &&
-            selection_.right == capture_->bounds.right && selection_.bottom == capture_->bounds.bottom &&
-            !capture_->raster.pixels.empty()) {
-            return std::move(capture_->raster);
-        }
-        auto base = crop_virtual_capture(*capture_, selection_);
-        if (!base) return std::nullopt;
-        if (annotations_.empty()) return base;
+    std::optional<Raster> readback_selection_unannotated() {
+        const int cw = selection_.right - selection_.left;
+        const int ch = selection_.bottom - selection_.top;
+        if (cw <= 0 || ch <= 0) return std::nullopt;
+        const auto sel_w = static_cast<UINT>(cw);
+        const auto sel_h = static_cast<UINT>(ch);
 
-        // Render cropped base + all Direct2D vector annotations at 1:1 physical pixels (96 DPI).
-        if (!sh_.gfx.ensure_device(nullptr)) return base;
+        ID3D11Device* d3d = sh_.gfx.d3d();
+        ID3D11DeviceContext* ctx = sh_.gfx.d3d_context();
+        if (!d3d || !ctx) return std::nullopt;
+
+        ID3D11Texture2D* staging = sh_.wgc_staging.acquire_single(d3d, sel_w, sel_h);
+        if (!staging) return std::nullopt;
+
+        std::vector<CaptureRect> covered;
+        covered.reserve(monitors_.size());
+        for (const auto& m : monitors_) {
+            if (!m->frozen_tex) continue;
+            const RECT isect = rect_intersect(selection_, m->info.rect);
+            if (!rect_valid(isect)) continue;
+            const auto src_x = static_cast<UINT>(isect.left - m->info.rect.left);
+            const auto src_y = static_cast<UINT>(isect.top - m->info.rect.top);
+            const auto dst_x = static_cast<UINT>(isect.left - selection_.left);
+            const auto dst_y = static_cast<UINT>(isect.top - selection_.top);
+            const auto iw = static_cast<UINT>(isect.right - isect.left);
+            const auto ih = static_cast<UINT>(isect.bottom - isect.top);
+            const D3D11_BOX box{.left = src_x, .top = src_y, .front = 0, .right = src_x + iw, .bottom = src_y + ih, .back = 1};
+            ctx->CopySubresourceRegion(staging, 0, dst_x, dst_y, 0, m->frozen_tex.get(), 0, &box);
+            covered.push_back(CaptureRect{
+                .left = static_cast<int>(dst_x),
+                .top = static_cast<int>(dst_y),
+                .right = static_cast<int>(dst_x + iw),
+                .bottom = static_cast<int>(dst_y + ih),
+            });
+        }
+
+        Raster out;
+        out.w = sel_w;
+        out.h = sel_h;
+        const size_t total_bytes = static_cast<size_t>(sel_w) * sel_h * 4u;
+        out.pixels = sh_.capture_pool ? sh_.capture_pool->acquire(total_bytes) : ByteBuffer(total_bytes);
+
+        if (covered.empty()) {
+            fill_dead_space_opaque_black(out.pixels.data(), cw, ch, {});
+            return out;
+        }
+
+        ctx->Flush();
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return std::nullopt;
+        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+        const size_t dst_stride = static_cast<size_t>(sel_w) * 4u;
+        for (const CaptureRect& r : covered) {
+            const auto span_w = static_cast<UINT>(r.right - r.left);
+            for (int y = r.top; y < r.bottom; ++y) {
+                const auto* srow = reinterpret_cast<const uint32_t*>(
+                    src_base + (static_cast<size_t>(y) * mapped.RowPitch) + (static_cast<size_t>(r.left) * 4u));
+                auto* drow = reinterpret_cast<uint32_t*>(
+                    out.pixels.data() + (static_cast<size_t>(y) * dst_stride) + (static_cast<size_t>(r.left) * 4u));
+                for (UINT x = 0; x < span_w; ++x) {
+                    drow[x] = srow[x] | 0xFF000000u;
+                }
+            }
+        }
+        ctx->Unmap(staging, 0);
+
+        fill_dead_space_opaque_black(out.pixels.data(), cw, ch, covered);
+        return out;
+    }
+
+    std::optional<Raster> compose_final_raster() {
+        if (!has_frozen_frame_ || !has_selection_ || !rect_valid(selection_)) return std::nullopt;
+        if (annotations_.empty()) {
+            return readback_selection_unannotated();
+        }
+
+        const int cw = selection_.right - selection_.left;
+        const int ch = selection_.bottom - selection_.top;
+        if (cw <= 0 || ch <= 0) return std::nullopt;
+        const auto sel_w = static_cast<UINT>(cw);
+        const auto sel_h = static_cast<UINT>(ch);
+
+        // Render overlapping monitor GPU bitmaps + all Direct2D vector annotations directly into `rt`
+        // at 1:1 physical pixels (96 DPI), eliminating CPU crop and intermediate GPU re-upload.
+        if (!sh_.gfx.ensure_device(nullptr)) return readback_selection_unannotated();
         wil::com_ptr<ID2D1DeviceContext6> dc;
-        if (FAILED(sh_.gfx.d2d_device()->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc)) || !dc) return base;
+        if (FAILED(sh_.gfx.d2d_device()->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc)) || !dc) {
+            return readback_selection_unannotated();
+        }
 
         const D2D1_PIXEL_FORMAT pfmt = D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
         const auto target_props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, pfmt, 96.0f, 96.0f);
         wil::com_ptr<ID2D1Bitmap1> rt;
-        if (FAILED(dc->CreateBitmap(D2D1::SizeU(base->w, base->h), nullptr, 0, &target_props, &rt)) || !rt) return base;
-
-        const auto src_props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
-                                                       D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-        wil::com_ptr<ID2D1Bitmap1> src_bmp;
-        if (FAILED(dc->CreateBitmap(D2D1::SizeU(base->w, base->h), base->pixels.data(), base->w * 4u, &src_props, &src_bmp)) || !src_bmp) {
-            return base;
+        if (FAILED(dc->CreateBitmap(D2D1::SizeU(sel_w, sel_h), nullptr, 0, &target_props, &rt)) || !rt) {
+            return readback_selection_unannotated();
         }
 
         wil::com_ptr<ID2D1SolidColorBrush> brush;
-        if (FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush)) || !brush) return base;
+        if (FAILED(dc->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush)) || !brush) {
+            return readback_selection_unannotated();
+        }
 
         dc->SetTarget(rt.get());
         dc->SetDpi(96.0f, 96.0f);
         dc->BeginDraw();
-        dc->DrawBitmap(src_bmp.get(), D2D1::RectF(0.0f, 0.0f, static_cast<float>(base->w), static_cast<float>(base->h)));
+        dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
+        for (const auto& m : monitors_) {
+            if (!m->frozen_bmp_px) continue;
+            const RECT isect = rect_intersect(selection_, m->info.rect);
+            if (!rect_valid(isect)) continue;
+            const D2D1_RECT_F src_r = D2D1::RectF(
+                static_cast<float>(isect.left - m->info.rect.left),
+                static_cast<float>(isect.top - m->info.rect.top),
+                static_cast<float>(isect.right - m->info.rect.left),
+                static_cast<float>(isect.bottom - m->info.rect.top));
+            const D2D1_RECT_F dst_r = D2D1::RectF(
+                static_cast<float>(isect.left - selection_.left),
+                static_cast<float>(isect.top - selection_.top),
+                static_cast<float>(isect.right - selection_.left),
+                static_cast<float>(isect.bottom - selection_.top));
+            dc->DrawBitmap(m->frozen_bmp_px.get(), dst_r, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src_r);
+        }
         const auto ox = static_cast<float>(selection_.left);
         const auto oy = static_cast<float>(selection_.top);
         ID2D1Factory* fac = sh_.gfx.d2d_factory();
@@ -2247,27 +2463,38 @@ private:
         }
         const HRESULT end_hr = dc->EndDraw();
         dc->SetTarget(nullptr);
-        if (FAILED(end_hr)) return base;
+        if (FAILED(end_hr)) return readback_selection_unannotated();
 
-        // Read back GPU target to CPU BGRA buffer
+        // Read back GPU target directly into a non-zero-initialized Raster, fusing opaque alpha in one pass.
         const auto cpu_props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, pfmt, 96.0f, 96.0f);
         wil::com_ptr<ID2D1Bitmap1> staging;
-        if (FAILED(dc->CreateBitmap(D2D1::SizeU(base->w, base->h), nullptr, 0, &cpu_props, &staging)) || !staging) return base;
-        if (FAILED(staging->CopyFromBitmap(nullptr, rt.get(), nullptr))) return base;
+        if (FAILED(dc->CreateBitmap(D2D1::SizeU(sel_w, sel_h), nullptr, 0, &cpu_props, &staging)) || !staging) {
+            return readback_selection_unannotated();
+        }
+        if (FAILED(staging->CopyFromBitmap(nullptr, rt.get(), nullptr))) {
+            return readback_selection_unannotated();
+        }
 
         D2D1_MAPPED_RECT mapped{};
-        if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) return base;
-        const size_t row_bytes = static_cast<size_t>(base->w) * 4u;
-        for (UINT y = 0; y < base->h; ++y) {
-            std::memcpy(base->pixels.data() + (static_cast<size_t>(y) * row_bytes),
-                        mapped.bits + (static_cast<size_t>(y) * mapped.pitch), row_bytes);
+        if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+            return readback_selection_unannotated();
+        }
+
+        Raster out;
+        out.w = sel_w;
+        out.h = sel_h;
+        const size_t total_bytes = static_cast<size_t>(sel_w) * sel_h * 4u;
+        out.pixels = sh_.capture_pool ? sh_.capture_pool->acquire(total_bytes) : ByteBuffer(total_bytes);
+        const size_t dst_stride = static_cast<size_t>(sel_w) * 4u;
+        for (UINT y = 0; y < sel_h; ++y) {
+            const auto* srow = reinterpret_cast<const uint32_t*>(mapped.bits + (static_cast<size_t>(y) * mapped.pitch));
+            auto* drow = reinterpret_cast<uint32_t*>(out.pixels.data() + (static_cast<size_t>(y) * dst_stride));
+            for (UINT x = 0; x < sel_w; ++x) {
+                drow[x] = srow[x] | 0xFF000000u;
+            }
         }
         staging->Unmap();
-
-        auto* px32 = reinterpret_cast<uint32_t*>(base->pixels.data());
-        const size_t count = static_cast<size_t>(base->w) * base->h;
-        for (size_t i = 0; i < count; ++i) px32[i] |= 0xFF000000u;
-        return base;
+        return out;
     }
 
     void confirm_capture() {
@@ -3179,7 +3406,12 @@ private:
     Shared& sh_;
     HINSTANCE inst_ = nullptr;
     OverlayMode mode_ = OverlayMode::Screenshot;
-    std::optional<VirtualCapture> capture_;
+    bool has_frozen_frame_ = false;
+    RECT virtual_bounds_{};
+    static constexpr UINT LOUPE_TILE_SIZE = 64u;
+    mutable wil::com_ptr<ID3D11Texture2D> loupe_staging_;
+    mutable RECT loupe_tile_rect_{};
+    mutable std::vector<uint8_t> loupe_tile_;
     SnapTargets snaps_;
     WindowInfo foreground_info_;
     std::vector<std::unique_ptr<MonitorWindow>> monitors_;

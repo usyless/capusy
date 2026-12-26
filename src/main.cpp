@@ -150,6 +150,8 @@ public:
         if (history_win_) history_win_->hide();
         if (settings_win_) settings_win_->hide();
         (void)OleFlushClipboard();
+        sh_.wgc_staging.reset();
+        if (sh_.capture_pool) sh_.capture_pool->trim();
         sh_.history.close();
         if (tray_hwnd_) {
             audio_watcher_.stop();
@@ -166,6 +168,7 @@ public:
 private:
     void wire_callbacks() {
         sh_.gfx.on_device_changed = [this] {
+            sh_.wgc_staging.reset();
             sh_.thumbs.reset_gpu();
             sh_.previews.reset_gpu();
             if (history_win_) history_win_->reset_gpu();
@@ -198,7 +201,8 @@ private:
             }
         };
         sh_.on_test_toast = [this] {
-            if (auto cap = capture_virtual_screen(false, sh_.gfx.d3d())) {
+            if (!sh_.gfx.ensure_device(nullptr)) return;
+            if (auto cap = capture_virtual_screen(false, sh_.gfx.d3d(), &sh_.wgc_staging, sh_.capture_pool.get())) {
                 toast_win_->show_capture(L"", &cap->raster, cap->raster.w, cap->raster.h, false, false);
             }
         };
@@ -275,7 +279,7 @@ private:
         // Immediate capture with zero rate limits! Keep the shared GPU device warm so WGC and ToastWindow reuse it.
         if (!sh_.gfx.ensure_device(nullptr)) return;
         WindowInfo win_info = foreground_window_info();
-        auto cap = capture_virtual_screen(sh_.settings.capture_cursor, sh_.gfx.d3d());
+        auto cap = capture_virtual_screen(sh_.settings.capture_cursor, sh_.gfx.d3d(), &sh_.wgc_staging, sh_.capture_pool.get());
         if (!cap) {
             schedule_idle_trim();
             return;
@@ -492,18 +496,27 @@ private:
             const ulp::win::COMWrapper<false> com{static_cast<DWORD>(COINIT_MULTITHREADED)};
             wil::com_ptr<IWICImagingFactory> wic;
             (void)CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+            ui::ByteBuffer encode_scratch;
             for (;;) {
                 EncodeJob job;
                 {
                     std::unique_lock lk{encode_mx_};
-                    encode_cv_.wait(lk, [&] { return encode_stop_ || !encode_queue_.empty(); });
+                    while (!encode_stop_ && encode_queue_.empty()) {
+                        if (encode_scratch.capacity() > 0u) {
+                            if (!encode_cv_.wait_for(lk, std::chrono::seconds{15}, [&] { return encode_stop_ || !encode_queue_.empty(); })) {
+                                encode_scratch.reset();
+                            }
+                        } else {
+                            encode_cv_.wait(lk, [&] { return encode_stop_ || !encode_queue_.empty(); });
+                        }
+                    }
                     if (encode_queue_.empty()) return;
                     job = std::move(encode_queue_.front());
                     encode_queue_.pop_front();
                 }
 
                 auto encoded = job.raster
-                    ? encode_raster_image(*job.raster, job.image_format, job.image_quality, wic.get())
+                    ? encode_raster_image(*job.raster, job.image_format, job.image_quality, wic.get(), &encode_scratch)
                     : std::nullopt;
                 const uint32_t cap_w = job.raster ? job.raster->w : 0u;
                 const uint32_t cap_h = job.raster ? job.raster->h : 0u;
@@ -831,6 +844,8 @@ private:
         if (any_ui_active()) return;
         if (history_win_) history_win_->release_idle_resources();
         sh_.clipboard_tracker.trim_all();
+        if (sh_.capture_pool) sh_.capture_pool->trim();
+        sh_.wgc_staging.reset();
         sh_.thumbs.clear();
         sh_.thumbs.stop();
         sh_.previews.clear();
