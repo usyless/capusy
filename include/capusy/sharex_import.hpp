@@ -205,9 +205,19 @@ inline void parse_tags_json(std::string_view tags_json, std::string& out_title, 
     }
     const auto sz = static_cast<size_t>(end_pos);
     out.clear();
-    out.resize(sz);
+    // Reserve 2 extra bytes so in-place `[` `]` wrapping of legacy ShareX JSON never reallocates.
+    out.reserve(sz + 2u);
     in.seekg(0, std::ios::beg);
-    if (sz > 0 && !in.read(out.data(), static_cast<std::streamsize>(sz))) {
+    bool read_ok = true;
+    out.resize_and_overwrite(sz, [&](char* p, size_t n) -> size_t {
+        if (n == 0u) return 0u;
+        if (!in.read(p, static_cast<std::streamsize>(n))) {
+            read_ok = false;
+            return 0u;
+        }
+        return n;
+    });
+    if (!read_ok) {
         if (error) *error = "Failed to read ShareX history file.";
         return false;
     }
@@ -428,6 +438,58 @@ inline void parse_tags_json(std::string_view tags_json, std::string& out_title, 
         }
     }
     return ShareXHistoryFormat::Unknown;
+}
+
+/// Normalizes raw legacy ShareX JSON text in-place (UTF-8 BOM, unwrapped comma-separated objects,
+/// optional trailing comma) into a valid JSON array string without duplicating the buffer.
+inline void normalize_sharex_json_array_in_place(std::string& buf) {
+    size_t start = 0;
+    size_t end = buf.size();
+    if (end >= 3u &&
+        static_cast<uint8_t>(buf[0]) == 0xEFu &&
+        static_cast<uint8_t>(buf[1]) == 0xBBu &&
+        static_cast<uint8_t>(buf[2]) == 0xBFu) {
+        start = 3u;
+    }
+    while (start < end && (detail::is_ascii_space(buf[start]) || buf[start] == '\0')) ++start;
+    while (end > start && (detail::is_ascii_space(buf[end - 1u]) || buf[end - 1u] == '\0')) --end;
+    if (start >= end) {
+        buf.assign("[]");
+        return;
+    }
+
+    if (buf[start] == '[') {
+        const size_t len = end - start;
+        if (start > 0u) {
+            std::memmove(buf.data(), buf.data() + start, len);
+        }
+        buf.resize(len);
+        return;
+    }
+
+    // Legacy ShareX History.json stores comma-separated objects without enclosing `[` `]`.
+    // Strip any stray trailing comma left by an interrupted append.
+    while (end > start && (buf[end - 1u] == ',' || detail::is_ascii_space(buf[end - 1u]))) {
+        --end;
+    }
+    if (start >= end) {
+        buf.assign("[]");
+        return;
+    }
+
+    const size_t len = end - start;
+    const size_t new_size = len + 2u;
+    if (new_size > buf.size()) {
+        buf.resize(new_size);
+    }
+    if (start != 1u) {
+        std::memmove(buf.data() + 1u, buf.data() + start, len);
+    }
+    buf[0] = '[';
+    buf[len + 1u] = ']';
+    if (buf.size() != new_size) {
+        buf.resize(new_size);
+    }
 }
 
 /// Normalizes raw legacy ShareX JSON text (UTF-8 BOM, unwrapped comma-separated objects, optional trailing comma)
@@ -695,17 +757,17 @@ inline bool import_sharex_json(
         return true;
     }
 
-    const std::string normalized = normalize_sharex_json_array(raw);
-    raw.clear();
-    raw.shrink_to_fit();
+    normalize_sharex_json_array_in_place(raw);
 
     std::vector<ShareXHistoryItemJson> items;
     glz::context glz_ctx{};
     constexpr auto glz_opts = glz::opts{.error_on_unknown_keys = false};
-    if (const auto parse_err = glz::read<glz_opts>(items, normalized, glz_ctx)) {
+    if (const auto parse_err = glz::read<glz_opts>(items, raw, glz_ctx)) {
         if (error) *error = "Failed to parse ShareX JSON history file.";
         return false;
     }
+    raw.clear();
+    raw.shrink_to_fit();
 
     // Guard against accidentally selecting a non-history ShareX JSON config (e.g. ApplicationConfig.json).
     if (!items.empty()) {

@@ -806,6 +806,44 @@ static void test_sharex_import() {
     CHECK(normalize_sharex_json_array("  [{\"FileName\":\"a.png\"}]  ") == "[{\"FileName\":\"a.png\"}]");
     CHECK(normalize_sharex_json_array("   ") == "[]");
 
+    // In-place normalization must match and never reallocate when +2 bytes are reserved
+    {
+        std::string s = "\xEF\xBB\xBF{\"FileName\":\"a.png\"},\r\n{\"FileName\":\"b.png\"},\r\n";
+        normalize_sharex_json_array_in_place(s);
+        CHECK(s == "[{\"FileName\":\"a.png\"},\r\n{\"FileName\":\"b.png\"}]");
+    }
+    {
+        // Large unwrapped buffer starting at byte 0 with +2 reserved capacity must normalize without reallocating
+        constexpr std::string_view payload = "{\"FileName\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa.png\"}";
+        std::string s;
+        s.reserve(payload.size() + 2u);
+        s.assign(payload);
+        const char* orig_ptr = s.data();
+        normalize_sharex_json_array_in_place(s);
+        CHECK(s == "[{\"FileName\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa.png\"}]");
+        CHECK(s.data() == orig_ptr);
+    }
+    {
+        std::string s = " {\"FileName\":\"single_leading_space.png\"}";
+        s.reserve(s.size() + 2u);
+        const char* orig_ptr = s.data();
+        normalize_sharex_json_array_in_place(s);
+        CHECK(s == "[{\"FileName\":\"single_leading_space.png\"}]");
+        CHECK(s.data() == orig_ptr);
+    }
+    {
+        std::string s = "  [{\"FileName\":\"already_wrapped_array.png\"}]  ";
+        const char* orig_ptr = s.data();
+        normalize_sharex_json_array_in_place(s);
+        CHECK(s == "[{\"FileName\":\"already_wrapped_array.png\"}]");
+        CHECK(s.data() == orig_ptr);
+    }
+    {
+        std::string s = "\xEF\xBB\xBF  ,,,  ";
+        normalize_sharex_json_array_in_place(s);
+        CHECK(s == "[]");
+    }
+
     // 4. End-to-end SQLite History.db + legacy JSON import tests
     const fs::path base = fs::temp_directory_path() / L"capusy_test_sharex";
     std::error_code ec;

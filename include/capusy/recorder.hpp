@@ -923,6 +923,32 @@ private:
         });
 
         const DWORD frame_bytes = surface.frame_bytes();
+        // Reusable pool of MF memory buffers for SW/WMV recording: copies directly from the mapped D3D11
+        // staging texture into a locked buffer, eliminating intermediate scratch copies and per-frame allocations.
+        // Reuse checks COM refcount == 1 so buffers still held by the queue or encoder MFT are never overwritten.
+        constexpr size_t MAX_CPU_BUFFER_POOL = 10u;
+        std::vector<wil::com_ptr<IMFMediaBuffer>> cpu_buf_pool;
+        if (!using_dxgi_nv12) {
+            cpu_buf_pool.reserve(MAX_CPU_BUFFER_POOL);
+        }
+        const auto acquire_cpu_buf = [&] -> wil::com_ptr<IMFMediaBuffer> {
+            for (const auto& candidate : cpu_buf_pool) {
+                if (!candidate) continue;
+                candidate->AddRef();
+                if (candidate->Release() == 1u) {
+                    return candidate;
+                }
+            }
+            if (cpu_buf_pool.size() < MAX_CPU_BUFFER_POOL) {
+                wil::com_ptr<IMFMediaBuffer> fresh;
+                if (SUCCEEDED(MFCreateMemoryBuffer(frame_bytes, &fresh)) && fresh) {
+                    cpu_buf_pool.push_back(fresh);
+                    return fresh;
+                }
+            }
+            return nullptr;
+        };
+
         uint64_t next_slot = 0;
         LONGLONG last_ts_100ns = -1;
 
@@ -943,7 +969,6 @@ private:
             }
 
             if (!queue_full && ts_100ns > last_ts_100ns) {
-                wil::com_ptr<IMFMediaBuffer> buf;
                 wil::com_ptr<IMFSample> sample;
 
                 if (using_dxgi_nv12) {
@@ -951,6 +976,7 @@ private:
                         res.first_frame = surface.copy_first_frame();
                     }
                     if (const auto nv12_tex = surface.render_nv12_frame()) {
+                        wil::com_ptr<IMFMediaBuffer> buf;
                         if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_tex.get(), 0, FALSE, &buf)) && buf &&
                             SUCCEEDED(MFCreateSample(&sample)) && sample) {
                             DWORD contig_len = (w * h * 3u) / 2u;
@@ -963,22 +989,26 @@ private:
                             sample->SetSampleDuration(frame_dur_100ns);
                         }
                     }
-                } else if (surface.readback_cpu_bgra()) {
-                    if (!res.first_frame) {
-                        res.first_frame = surface.copy_first_frame();
-                    }
-                    if (SUCCEEDED(MFCreateMemoryBuffer(frame_bytes, &buf)) && buf &&
-                        SUCCEEDED(MFCreateSample(&sample)) && sample) {
-                        BYTE* dst_ptr = nullptr;
-                        if (SUCCEEDED(buf->Lock(&dst_ptr, nullptr, nullptr)) && dst_ptr) {
-                            std::memcpy(dst_ptr, surface.cpu_bits(), frame_bytes);
-                            buf->Unlock();
-                            buf->SetCurrentLength(frame_bytes);
-                            sample->AddBuffer(buf.get());
+                } else if (auto pooled_buf = acquire_cpu_buf()) {
+                    BYTE* dst_ptr = nullptr;
+                    DWORD max_len = 0;
+                    if (SUCCEEDED(pooled_buf->Lock(&dst_ptr, &max_len, nullptr))) {
+                        bool read_ok = false;
+                        {
+                            const auto unlock_guard = wil::scope_exit([&] { pooled_buf->Unlock(); });
+                            if (dst_ptr && max_len >= frame_bytes) {
+                                read_ok = surface.readback_cpu_bgra_into(dst_ptr, w * 4u);
+                                if (read_ok && !res.first_frame) {
+                                    res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(dst_ptr, w, h, w * 4u);
+                                }
+                            }
+                        }
+                        if (read_ok &&
+                            SUCCEEDED(pooled_buf->SetCurrentLength(frame_bytes)) &&
+                            SUCCEEDED(MFCreateSample(&sample)) && sample) {
+                            sample->AddBuffer(pooled_buf.get());
                             sample->SetSampleTime(ts_100ns);
                             sample->SetSampleDuration(frame_dur_100ns);
-                        } else {
-                            sample.reset();
                         }
                     }
                 }
@@ -1014,6 +1044,7 @@ private:
 
         if (cancel_requested_.load(std::memory_order_acquire)) {
             writer.reset();
+            cpu_buf_pool.clear();
             dxgi_mgr.reset();
             surface.shutdown();
             fs::remove(output_path, ec);
@@ -1025,6 +1056,7 @@ private:
         const uint64_t total_frames_written = frames_written.load(std::memory_order_relaxed);
         if (total_frames_written > 0 && SUCCEEDED(writer->Finalize())) {
             writer.reset();
+            cpu_buf_pool.clear();
             dxgi_mgr.reset();
             surface.shutdown();
             res.size_bytes = fs::file_size(output_path, ec);
@@ -1032,6 +1064,7 @@ private:
             res.ok = true;
         } else {
             writer.reset();
+            cpu_buf_pool.clear();
             dxgi_mgr.reset();
             surface.shutdown();
             fs::remove(output_path, ec);
@@ -1114,11 +1147,27 @@ private:
         }
         surface.wait_initial_frames(stop_requested_, 600u);
 
+        wil::com_ptr<IWICBitmap> src_bmp;
+        if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, &src_bmp)) || !src_bmp) {
+            surface.shutdown();
+            global_meta.reset();
+            encoder.reset();
+            stream.reset();
+            fs::remove(output_path, ec);
+            res.error = "Failed to allocate WIC frame bitmap for GIF recording";
+            return res;
+        }
+
         const auto t0 = std::chrono::steady_clock::now();
         const uint16_t nominal_delay_cs = gif_frame_delay_cs(fps);
         const WICBitmapDitherType dither = cfg.gif_dither ? WICBitmapDitherTypeErrorDiffusion : WICBitmapDitherTypeNone;
-        const UINT stride = w * 4u;
-        const UINT frame_bytes = surface.frame_bytes();
+        const UINT row_bytes = w * 4u;
+        const WICRect lock_rc{
+            .X = 0,
+            .Y = 0,
+            .Width = static_cast<INT>(w),
+            .Height = static_cast<INT>(h),
+        };
 
         HighResFramePacer pacer;
         uint64_t next_slot = 0;
@@ -1130,13 +1179,31 @@ private:
             const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(cap_time - t0).count();
             const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
             surface.update_from_monitors();
-            if (!surface.readback_cpu_bgra()) {
+
+            bool read_ok = false;
+            {
+                wil::com_ptr<IWICBitmapLock> lock;
+                if (SUCCEEDED(src_bmp->Lock(&lock_rc, WICBitmapLockWrite, &lock)) && lock) {
+                    UINT dst_stride = 0;
+                    UINT dst_buf_size = 0;
+                    BYTE* dst_ptr = nullptr;
+                    if (SUCCEEDED(lock->GetStride(&dst_stride)) &&
+                        SUCCEEDED(lock->GetDataPointer(&dst_buf_size, &dst_ptr)) &&
+                        dst_ptr &&
+                        dst_stride >= row_bytes &&
+                        static_cast<uint64_t>(dst_buf_size) >=
+                            (static_cast<uint64_t>(h - 1u) * dst_stride) + row_bytes) {
+                        read_ok = surface.readback_cpu_bgra_into(dst_ptr, dst_stride);
+                        if (read_ok && !res.first_frame) {
+                            res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(dst_ptr, w, h, dst_stride);
+                        }
+                    }
+                }
+            }
+            if (!read_ok) {
                 next_slot = slot + 1ull;
                 pacer.wait_until(t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)}, stop_requested_);
                 continue;
-            }
-            if (!res.first_frame) {
-                res.first_frame = surface.copy_first_frame();
             }
 
             uint16_t delay_cs = nominal_delay_cs;
@@ -1148,41 +1215,36 @@ private:
             }
             prev_capture_time = cap_time;
 
-            wil::com_ptr<IWICBitmap> src_bmp;
-            if (SUCCEEDED(wic->CreateBitmapFromMemory(
-                    w, h, GUID_WICPixelFormat32bppBGR, stride, frame_bytes,
-                    const_cast<BYTE*>(reinterpret_cast<const BYTE*>(surface.cpu_bits())), &src_bmp)) && src_bmp) {
-                wil::com_ptr<IWICPalette> palette;
-                wil::com_ptr<IWICFormatConverter> conv;
-                wil::com_ptr<IWICBitmapFrameEncode> frame;
-                if (SUCCEEDED(wic->CreatePalette(&palette)) && palette &&
-                    SUCCEEDED(palette->InitializeFromBitmap(src_bmp.get(), cfg.gif_colors, FALSE)) &&
-                    SUCCEEDED(wic->CreateFormatConverter(&conv)) && conv &&
-                    SUCCEEDED(conv->Initialize(src_bmp.get(), GUID_WICPixelFormat8bppIndexed, dither,
-                                               palette.get(), 0.0, WICBitmapPaletteTypeCustom)) &&
-                    SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && frame &&
-                    SUCCEEDED(frame->Initialize(nullptr))) {
-                    (void)frame->SetSize(w, h);
-                    WICPixelFormatGUID pf = GUID_WICPixelFormat8bppIndexed;
-                    (void)frame->SetPixelFormat(&pf);
-                    (void)frame->SetPalette(palette.get());
+            wil::com_ptr<IWICPalette> palette;
+            wil::com_ptr<IWICFormatConverter> conv;
+            wil::com_ptr<IWICBitmapFrameEncode> frame;
+            if (SUCCEEDED(wic->CreatePalette(&palette)) && palette &&
+                SUCCEEDED(palette->InitializeFromBitmap(src_bmp.get(), cfg.gif_colors, FALSE)) &&
+                SUCCEEDED(wic->CreateFormatConverter(&conv)) && conv &&
+                SUCCEEDED(conv->Initialize(src_bmp.get(), GUID_WICPixelFormat8bppIndexed, dither,
+                                           palette.get(), 0.0, WICBitmapPaletteTypeCustom)) &&
+                SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && frame &&
+                SUCCEEDED(frame->Initialize(nullptr))) {
+                (void)frame->SetSize(w, h);
+                WICPixelFormatGUID pf = GUID_WICPixelFormat8bppIndexed;
+                (void)frame->SetPixelFormat(&pf);
+                (void)frame->SetPalette(palette.get());
 
-                    wil::com_ptr<IWICMetadataQueryWriter> fmeta;
-                    if (SUCCEEDED(frame->GetMetadataQueryWriter(&fmeta)) && fmeta) {
-                        PROPVARIANT pv_delay{};
-                        pv_delay.vt = VT_UI2;
-                        pv_delay.uiVal = delay_cs;
-                        (void)fmeta->SetMetadataByName(L"/grctlext/Delay", &pv_delay);
+                wil::com_ptr<IWICMetadataQueryWriter> fmeta;
+                if (SUCCEEDED(frame->GetMetadataQueryWriter(&fmeta)) && fmeta) {
+                    PROPVARIANT pv_delay{};
+                    pv_delay.vt = VT_UI2;
+                    pv_delay.uiVal = delay_cs;
+                    (void)fmeta->SetMetadataByName(L"/grctlext/Delay", &pv_delay);
 
-                        PROPVARIANT pv_disp{};
-                        pv_disp.vt = VT_UI1;
-                        pv_disp.bVal = 1; // Do not dispose (full-frame overwrite)
-                        (void)fmeta->SetMetadataByName(L"/grctlext/Disposal", &pv_disp);
-                    }
+                    PROPVARIANT pv_disp{};
+                    pv_disp.vt = VT_UI1;
+                    pv_disp.bVal = 1; // Do not dispose (full-frame overwrite)
+                    (void)fmeta->SetMetadataByName(L"/grctlext/Disposal", &pv_disp);
+                }
 
-                    if (SUCCEEDED(frame->WriteSource(conv.get(), nullptr)) && SUCCEEDED(frame->Commit())) {
-                        ++frames_written;
-                    }
+                if (SUCCEEDED(frame->WriteSource(conv.get(), nullptr)) && SUCCEEDED(frame->Commit())) {
+                    ++frames_written;
                 }
             }
 

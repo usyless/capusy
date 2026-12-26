@@ -2,6 +2,7 @@
 
 #include "capture_logic.hpp"
 #include "common.hpp"
+#include "ui/preview_math.hpp"
 #include "ui/thumbs.hpp"
 
 #include <usylibpp/ui/wgc.hpp>
@@ -596,13 +597,13 @@ public:
         video_ctx_.reset();
         video_dev_.reset();
         src_tex_.reset();
-        cpu_buf_.reset();
         dev_.reset();
     }
 
+    static constexpr uint32_t FIRST_FRAME_MAX_SIDE = 512u;
+
     [[nodiscard]] ID3D11Device* d3d_device() const noexcept { return dev_.d3d.get(); }
     [[nodiscard]] DWORD frame_bytes() const noexcept { return out_w_ * out_h_ * 4u; }
-    [[nodiscard]] const void* cpu_bits() const noexcept { return cpu_buf_.data(); }
 
     /// Waits briefly for each intersecting monitor to deliver its initial desktop frame so frame 0 is never black.
     void wait_initial_frames(const std::atomic<bool>& stop_requested, DWORD timeout_ms = 600u) {
@@ -682,7 +683,7 @@ public:
 
     /// Ensures CPU BGRA staging pipeline is ready (uses GPU VideoProcessor scaling when `scaled_`, with CPU fallback).
     bool init_cpu_pipeline(std::string& err) {
-        if (staging_tex_ && cpu_buf_.size() == frame_bytes()) return true;
+        if (staging_tex_) return true;
 
         if (scaled_ && !vp_bgra_) {
             if (ensure_video_interfaces() &&
@@ -728,22 +729,65 @@ public:
             return false;
         }
         staging_uses_cpu_scale_ = scaled_ && !gpu_scaled;
-        cpu_buf_.resize_for_overwrite(frame_bytes());
         return true;
     }
 
-    /// Reads the current composed GPU frame into `cpu_bits()` (opaque 32bpp top-down BGRA, `out_w × out_h`).
-    bool readback_cpu_bgra() noexcept {
-        if (!staging_tex_ || cpu_buf_.size() != frame_bytes()) return false;
+    /// Builds an opaque 32bpp top-down BGRA thumbnail raster downsampled so `max(w, h) <= max_side`
+    /// (preserving `target_w × target_h` output bounds without upscaling).
+    [[nodiscard]] static std::optional<ui::Raster> make_thumbnail_from_bgra(
+        const uint8_t* src, uint32_t src_w, uint32_t src_h, uint32_t src_pitch,
+        uint32_t target_w, uint32_t target_h, uint32_t max_side = FIRST_FRAME_MAX_SIDE) {
+        const size_t min_pitch = static_cast<size_t>(src_w) * 4u;
+        if (!src || src_w == 0u || src_h == 0u || target_w == 0u || target_h == 0u || src_pitch < min_pitch) {
+            return std::nullopt;
+        }
+        const auto [tw, th] = ui::fit_scaled_size(target_w, target_h, max_side);
+        if (tw == 0u || th == 0u) return std::nullopt;
+
+        ui::Raster thumb;
+        thumb.w = tw;
+        thumb.h = th;
+        thumb.pixels.resize_for_overwrite(static_cast<size_t>(tw) * th * 4u);
+
+        if (src_w == tw && src_h == th) {
+            const size_t dst_stride = static_cast<size_t>(tw) * 4u;
+            for (UINT y = 0; y < th; ++y) {
+                const auto* srow = reinterpret_cast<const uint32_t*>(src + (static_cast<size_t>(y) * src_pitch));
+                auto* drow = reinterpret_cast<uint32_t*>(thumb.pixels.data() + (static_cast<size_t>(y) * dst_stride));
+                for (UINT x = 0; x < tw; ++x) {
+                    drow[x] = srow[x] | 0xFF000000u;
+                }
+            }
+        } else {
+            wgc_detail::cpu_scale_bgra_bilinear(src, src_w, src_h, src_pitch, thumb.pixels.data(), tw, th);
+        }
+        return thumb;
+    }
+
+    [[nodiscard]] static std::optional<ui::Raster> make_thumbnail_from_bgra(
+        const uint8_t* src, uint32_t w, uint32_t h, uint32_t src_pitch,
+        uint32_t max_side = FIRST_FRAME_MAX_SIDE) {
+        return make_thumbnail_from_bgra(src, w, h, src_pitch, w, h, max_side);
+    }
+
+    /// Reads the current composed GPU frame directly into `dst` (32bpp top-down BGRA, `out_w × out_h`,
+    /// row pitch `dst_stride >= out_w * 4`), avoiding intermediate full-frame scratch buffers.
+    bool readback_cpu_bgra_into(uint8_t* dst, uint32_t dst_stride) noexcept {
+        const size_t row_bytes = static_cast<size_t>(out_w_) * 4u;
+        if (!staging_tex_ || !dst || out_w_ == 0u || out_h_ == 0u || dst_stride < row_bytes) return false;
 
         ID3D11Texture2D* read_src = src_tex_.get();
-        if (scaled_ && !staging_uses_cpu_scale_ && vp_bgra_ && video_ctx_ && vp_bgra_in_view_ && vp_bgra_out_view_) {
+        if (scaled_ && !staging_uses_cpu_scale_) {
+            if (!vp_bgra_ || !video_ctx_ || !vp_bgra_in_view_ || !vp_bgra_out_view_ || !scaled_bgra_tex_) {
+                return false;
+            }
             D3D11_VIDEO_PROCESSOR_STREAM stream{};
             stream.Enable = TRUE;
             stream.pInputSurface = vp_bgra_in_view_.get();
-            if (SUCCEEDED(video_ctx_->VideoProcessorBlt(vp_bgra_.get(), vp_bgra_out_view_.get(), 0, 1, &stream))) {
-                read_src = scaled_bgra_tex_.get();
+            if (FAILED(video_ctx_->VideoProcessorBlt(vp_bgra_.get(), vp_bgra_out_view_.get(), 0, 1, &stream))) {
+                return false;
             }
+            read_src = scaled_bgra_tex_.get();
         }
 
         dev_.ctx->CopyResource(staging_tex_.get(), read_src);
@@ -756,32 +800,31 @@ public:
         const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
         if (staging_uses_cpu_scale_) {
             wgc_detail::cpu_scale_bgra_bilinear(src_base, src_w_, src_h_, mapped.RowPitch,
-                                                cpu_buf_.data(), out_w_, out_h_);
-        } else {
-            const size_t row_bytes = static_cast<size_t>(out_w_) * 4u;
-            if (mapped.RowPitch == row_bytes) {
-                std::memcpy(cpu_buf_.data(), src_base, frame_bytes());
-            } else {
-                for (UINT y = 0; y < out_h_; ++y) {
-                    std::memcpy(cpu_buf_.data() + (static_cast<size_t>(y) * row_bytes),
-                                src_base + (static_cast<size_t>(y) * mapped.RowPitch),
-                                row_bytes);
+                                                dst, out_w_, out_h_);
+            if (dst_stride > row_bytes) {
+                for (UINT y = out_h_; y-- > 1u;) {
+                    std::memmove(dst + (static_cast<size_t>(y) * dst_stride),
+                                 dst + (static_cast<size_t>(y) * row_bytes),
+                                 row_bytes);
                 }
+            }
+        } else if (mapped.RowPitch == row_bytes && dst_stride == row_bytes) {
+            std::memcpy(dst, src_base, frame_bytes());
+        } else {
+            for (UINT y = 0; y < out_h_; ++y) {
+                std::memcpy(dst + (static_cast<size_t>(y) * dst_stride),
+                            src_base + (static_cast<size_t>(y) * mapped.RowPitch),
+                            row_bytes);
             }
         }
         return true;
     }
 
-    /// Captures a one-shot `ui::Raster` thumbnail (`out_w × out_h`, opaque BGRA) from the current GPU frame.
-    /// Works in both the zero-copy NV12 path (without keeping a permanent staging buffer) and the CPU readback path.
-    [[nodiscard]] std::optional<ui::Raster> copy_first_frame() {
-        if (staging_tex_ && cpu_buf_.size() == frame_bytes()) {
-            ui::Raster thumb;
-            thumb.w = out_w_;
-            thumb.h = out_h_;
-            thumb.pixels = cpu_buf_;
-            force_opaque(thumb);
-            return thumb;
+    /// Captures a one-shot downsampled `ui::Raster` thumbnail (`max(w, h) <= max_side`, opaque BGRA)
+    /// from the current GPU frame without keeping a permanent staging buffer or full-resolution raster.
+    [[nodiscard]] std::optional<ui::Raster> copy_first_frame(uint32_t max_side = FIRST_FRAME_MAX_SIDE) {
+        if (!dev_.d3d || !dev_.ctx || !src_tex_ || src_w_ == 0u || src_h_ == 0u || out_w_ == 0u || out_h_ == 0u) {
+            return std::nullopt;
         }
 
         // One-shot readback of `src_tex_` for HW NV12 mode (keeps zero steady-state staging RAM).
@@ -802,24 +845,9 @@ public:
         if (FAILED(dev_.ctx->Map(tmp.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return std::nullopt;
         const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(tmp.get(), 0); });
 
-        ui::Raster thumb;
-        thumb.w = out_w_;
-        thumb.h = out_h_;
-        thumb.pixels.resize_for_overwrite(frame_bytes());
-        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
-        if (scaled_) {
-            wgc_detail::cpu_scale_bgra_bilinear(src_base, src_w_, src_h_, mapped.RowPitch,
-                                                thumb.pixels.data(), out_w_, out_h_);
-        } else {
-            const size_t row_bytes = static_cast<size_t>(out_w_) * 4u;
-            for (UINT y = 0; y < out_h_; ++y) {
-                std::memcpy(thumb.pixels.data() + (static_cast<size_t>(y) * row_bytes),
-                            src_base + (static_cast<size_t>(y) * mapped.RowPitch),
-                            row_bytes);
-            }
-        }
-        force_opaque(thumb);
-        return thumb;
+        return make_thumbnail_from_bgra(
+            static_cast<const uint8_t*>(mapped.pData), src_w_, src_h_, mapped.RowPitch,
+            out_w_, out_h_, max_side);
     }
 
 private:
@@ -839,12 +867,6 @@ private:
         wil::com_ptr<ID3D11VideoProcessorOutputView> out_view;
         ULONG idle_refs = 2;
     };
-
-    static void force_opaque(ui::Raster& r) noexcept {
-        const size_t px_count = static_cast<size_t>(r.w) * r.h;
-        auto* px32 = reinterpret_cast<uint32_t*>(r.pixels.data());
-        for (size_t i = 0; i < px_count; ++i) px32[i] |= 0xFF000000u;
-    }
 
     static ULONG current_ref_count(IUnknown* p) noexcept {
         if (!p) return 0;
@@ -1013,7 +1035,6 @@ private:
     wil::com_ptr<ID3D11Texture2D> scaled_bgra_tex_;
 
     wil::com_ptr<ID3D11Texture2D> staging_tex_;
-    ui::ByteBuffer cpu_buf_;
 };
 
 } // namespace capusy
