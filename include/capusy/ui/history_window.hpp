@@ -166,7 +166,6 @@ public:
         sh_.previews.clear();
         sh_.thumbs.clear();
         pending_bmps_.clear();
-        std::vector<uint8_t>{}.swap(pending_scale_scratch_);
         pending_rows_.clear();
         pending_rows_.shrink_to_fit();
         page_cache_.clear();
@@ -227,9 +226,17 @@ public:
 
     void on_capture_saved(uint64_t job_id, int64_t saved_entry_id) {
         const int64_t pending_id = -static_cast<int64_t>(job_id);
-        pending_bmps_.erase(pending_id);
-        if (sh_.pending_captures.empty()) {
-            std::vector<uint8_t>{}.swap(pending_scale_scratch_);
+        if (const auto it = pending_bmps_.find(pending_id); it != pending_bmps_.end()) {
+            if (saved_entry_id > 0 && visible() && target_.ready()) {
+                const auto eid = static_cast<uint64_t>(saved_entry_id);
+                if (it->second.thumb) {
+                    sh_.thumbs.seed(eid, std::move(it->second.thumb), it->second.thumb_px);
+                }
+                if (it->second.preview) {
+                    sh_.previews.seed(eid, std::move(it->second.preview), it->second.preview_px);
+                }
+            }
+            pending_bmps_.erase(it);
         }
         if (!visible()) return;
 
@@ -317,7 +324,6 @@ public:
     void reset_gpu() {
         video_.reset_gpu();
         pending_bmps_.clear();
-        std::vector<uint8_t>{}.swap(pending_scale_scratch_);
         target_.release();
         full_dirty_ = true;
         pending_dirty_.clear();
@@ -404,6 +410,8 @@ private:
     struct PendingBitmaps {
         wil::com_ptr<ID2D1Bitmap1> thumb;
         wil::com_ptr<ID2D1Bitmap1> preview;
+        UINT thumb_px = 0;
+        UINT preview_px = 0;
     };
 
     struct RowItem {
@@ -539,28 +547,29 @@ private:
             (void)target_.dc()->CreateBitmap(D2D1::SizeU(r.w, r.h), r.pixels.data(), r.w * 4u, &props, &bmp);
         } else {
             const auto [sw, sh_px] = fit_scaled_size(r.w, r.h, max_side);
-            pending_scale_scratch_.resize(static_cast<size_t>(sw) * sh_px * 4u);
+            const size_t byte_size = static_cast<size_t>(sw) * sh_px * 4u;
+            ByteBuffer scratch = sh_.capture_pool ? sh_.capture_pool->acquire(byte_size) : ByteBuffer(byte_size);
             for (uint32_t yy = 0; yy < sh_px; ++yy) {
                 const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * r.h) / sh_px);
-                const uint8_t* srow = r.pixels.data() + (static_cast<size_t>(sy) * r.w * 4u);
-                uint8_t* drow = pending_scale_scratch_.data() + (static_cast<size_t>(yy) * sw * 4u);
+                const auto* srow = reinterpret_cast<const uint32_t*>(r.pixels.data() + (static_cast<size_t>(sy) * r.w * 4u));
+                auto* drow = reinterpret_cast<uint32_t*>(scratch.data() + (static_cast<size_t>(yy) * sw * 4u));
                 for (uint32_t xx = 0; xx < sw; ++xx) {
                     const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * r.w) / sw);
-                    std::memcpy(drow + (static_cast<size_t>(xx) * 4u), srow + (static_cast<size_t>(sx) * 4u), 4u);
+                    drow[xx] = srow[sx];
                 }
             }
-            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), pending_scale_scratch_.data(), sw * 4u, &props, &bmp);
+            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch.data(), sw * 4u, &props, &bmp);
         }
         return bmp;
     }
 
     [[nodiscard]] ID2D1Bitmap1* pending_bitmap_for(int64_t pending_id, bool full_preview) {
         if (!is_pending_id(pending_id) || !target_.ready()) return nullptr;
-        ID2D1Bitmap1* existing_thumb = nullptr;
+        wil::com_ptr<ID2D1Bitmap1> existing_thumb;
         if (const auto it = pending_bmps_.find(pending_id); it != pending_bmps_.end()) {
             if (full_preview) {
                 if (it->second.preview) return it->second.preview.get();
-                existing_thumb = it->second.thumb.get();
+                existing_thumb = it->second.thumb;
             } else {
                 if (it->second.thumb) return it->second.thumb.get();
             }
@@ -570,21 +579,26 @@ private:
         const Raster& r = *p->raster;
         if (r.pixels.size() < static_cast<size_t>(r.w) * r.h * 4u) return nullptr;
 
-        constexpr uint32_t THUMB_MAX_SIDE = 160u;
+        const uint32_t thumb_max = std::max<uint32_t>(160u, static_cast<uint32_t>(std::lround(112.0f * target_.scale())));
         constexpr uint32_t PREVIEW_MAX_SIDE = 2048u;
-        if (full_preview && existing_thumb && r.w <= THUMB_MAX_SIDE && r.h <= THUMB_MAX_SIDE) {
-            return existing_thumb;
+        if (full_preview && existing_thumb && r.w <= thumb_max && r.h <= thumb_max) {
+            PendingBitmaps& slot = pending_bmps_[pending_id];
+            slot.preview = existing_thumb;
+            slot.preview_px = PREVIEW_MAX_SIDE;
+            return existing_thumb.get();
         }
 
-        const uint32_t max_side = full_preview ? PREVIEW_MAX_SIDE : THUMB_MAX_SIDE;
+        const uint32_t max_side = full_preview ? PREVIEW_MAX_SIDE : thumb_max;
         wil::com_ptr<ID2D1Bitmap1> bmp = build_pending_bitmap(r, max_side);
         if (!bmp) return nullptr;
         ID2D1Bitmap1* raw = bmp.get();
         PendingBitmaps& slot = pending_bmps_[pending_id];
         if (full_preview) {
             slot.preview = std::move(bmp);
+            slot.preview_px = PREVIEW_MAX_SIDE;
         } else {
             slot.thumb = std::move(bmp);
+            slot.thumb_px = thumb_max;
         }
         return raw;
     }
@@ -2247,7 +2261,7 @@ private:
         if (items.empty()) return;
         if (items.size() == 1 && is_pending_id(items[0].id)) {
             if (const PendingCapture* p = sh_.find_pending_by_entry_id(items[0].id)) {
-                (void)copy_live_capture_to_clipboard(p->raster, p->state, &sh_.clipboard_tracker);
+                (void)copy_live_capture_to_clipboard(p->raster, p->state, &sh_.clipboard_tracker, sh_.capture_pool);
             }
             return;
         }
@@ -2259,7 +2273,7 @@ private:
         }
         if (paths.empty()) return;
         const bool single_image = (paths.size() == 1 && items.size() == 1 && items[0].kind == CaptureKind::Image);
-        (void)copy_captures_to_clipboard(paths, single_image, nullptr, &sh_.clipboard_tracker);
+        (void)copy_captures_to_clipboard(paths, single_image, nullptr, &sh_.clipboard_tracker, sh_.capture_pool);
     }
 
     void reveal_selected_entries() {
@@ -3113,7 +3127,6 @@ private:
     std::vector<int64_t> search_ids_;
     std::vector<RowItem> pending_rows_;
     std::unordered_map<int64_t, PendingBitmaps> pending_bmps_;
-    std::vector<uint8_t> pending_scale_scratch_;
     float loading_phase_ = 0.0f;
     mutable std::vector<CachedPage> page_cache_;
     mutable uint64_t page_clock_ = 0;

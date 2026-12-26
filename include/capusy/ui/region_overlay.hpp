@@ -320,7 +320,7 @@ public:
         std::vector<wil::com_ptr<ID3D11Texture2D>> gpu_textures;
         if (freeze_frame) {
             const bool snap_cursor = (mode_ == OverlayMode::Screenshot) ? include_cursor : false;
-            auto gpu_cap = capture_virtual_screen_gpu(snap_cursor, sh_.gfx.d3d());
+            auto gpu_cap = capture_virtual_screen_gpu(snap_cursor, sh_.gfx.d3d(), &sh_.wgc_staging);
             if (!gpu_cap || gpu_cap->monitors.empty()) {
                 if (sh_.on_visibility_changed) sh_.on_visibility_changed();
                 return false;
@@ -2160,9 +2160,17 @@ private:
                     buf[idx + 3u] = 255;
                 }
             }
-            picker_sv_bmp_.reset();
-            if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(sw), static_cast<UINT32>(sh)), buf.data(), static_cast<UINT32>(sw * 4u), &props, &picker_sv_bmp_))) {
-                picker_sv_bmp_h_ = picker_h_;
+            if (picker_sv_bmp_) {
+                if (SUCCEEDED(picker_sv_bmp_->CopyFromMemory(nullptr, buf.data(), static_cast<UINT32>(sw * 4u)))) {
+                    picker_sv_bmp_h_ = picker_h_;
+                } else {
+                    picker_sv_bmp_.reset();
+                }
+            }
+            if (!picker_sv_bmp_) {
+                if (SUCCEEDED(dc->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(sw), static_cast<UINT32>(sh)), buf.data(), static_cast<UINT32>(sw * 4u), &props, &picker_sv_bmp_))) {
+                    picker_sv_bmp_h_ = picker_h_;
+                }
             }
         }
     }
@@ -2455,6 +2463,9 @@ private:
 
     std::optional<Raster> compose_final_raster() {
         if (!has_frozen_frame_ || !has_selection_ || !rect_valid(selection_)) return std::nullopt;
+        if (sh_.settings.auto_copy_clipboard) {
+            sh_.clipboard_tracker.trim_all();
+        }
         if (annotations_.empty()) {
             return readback_selection_unannotated();
         }
@@ -2515,18 +2526,27 @@ private:
         dc->SetTarget(nullptr);
         if (FAILED(end_hr)) return readback_selection_unannotated();
 
-        // Read back GPU target directly into a non-zero-initialized Raster, fusing opaque alpha in one pass.
-        const auto cpu_props = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, pfmt, 96.0f, 96.0f);
-        wil::com_ptr<ID2D1Bitmap1> staging;
-        if (FAILED(dc->CreateBitmap(D2D1::SizeU(sel_w, sel_h), nullptr, 0, &cpu_props, &staging)) || !staging) {
+        // Read back GPU target via shared `WgcStagingCache` into a pooled Raster, fusing opaque alpha in one pass.
+        wil::com_ptr<IDXGISurface> rt_surf;
+        if (FAILED(rt->GetSurface(&rt_surf)) || !rt_surf) {
             return readback_selection_unannotated();
         }
-        if (FAILED(staging->CopyFromBitmap(nullptr, rt.get(), nullptr))) {
+        const auto rt_tex = rt_surf.try_query<ID3D11Texture2D>();
+        ID3D11Device* d3d = sh_.gfx.d3d();
+        ID3D11DeviceContext* ctx = sh_.gfx.d3d_context();
+        if (!rt_tex || !d3d || !ctx) {
             return readback_selection_unannotated();
         }
+        ID3D11Texture2D* staging = sh_.wgc_staging.acquire_single(d3d, sel_w, sel_h);
+        if (!staging) {
+            return readback_selection_unannotated();
+        }
+        const D3D11_BOX box{.left = 0, .top = 0, .front = 0, .right = sel_w, .bottom = sel_h, .back = 1};
+        ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, rt_tex.get(), 0, &box);
+        ctx->Flush();
 
-        D2D1_MAPPED_RECT mapped{};
-        if (FAILED(staging->Map(D2D1_MAP_OPTIONS_READ, &mapped))) {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
             return readback_selection_unannotated();
         }
 
@@ -2535,15 +2555,16 @@ private:
         out.h = sel_h;
         const size_t total_bytes = static_cast<size_t>(sel_w) * sel_h * 4u;
         out.pixels = sh_.capture_pool ? sh_.capture_pool->acquire(total_bytes) : ByteBuffer(total_bytes);
+        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
         const size_t dst_stride = static_cast<size_t>(sel_w) * 4u;
         for (UINT y = 0; y < sel_h; ++y) {
-            const auto* srow = reinterpret_cast<const uint32_t*>(mapped.bits + (static_cast<size_t>(y) * mapped.pitch));
+            const auto* srow = reinterpret_cast<const uint32_t*>(src_base + (static_cast<size_t>(y) * mapped.RowPitch));
             auto* drow = reinterpret_cast<uint32_t*>(out.pixels.data() + (static_cast<size_t>(y) * dst_stride));
             for (UINT x = 0; x < sel_w; ++x) {
                 drow[x] = srow[x] | 0xFF000000u;
             }
         }
-        staging->Unmap();
+        ctx->Unmap(staging, 0);
         return out;
     }
 

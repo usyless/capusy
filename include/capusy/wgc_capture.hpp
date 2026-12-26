@@ -36,21 +36,92 @@ struct WgcGpuMonitorFrame {
 
 namespace wgc_detail = usylibpp::ui::wgc;
 
-/// Per-device cache of D3D11 CPU-read staging textures for WGC screenshot & region readback.
-/// Avoids recreating staging textures per capture and prevents mid-capture reallocation on
-/// mixed-resolution multi-monitor setups. Clear via `reset()` on device loss / idle trim.
+/// Per-device cache of D3D11 CPU-read staging textures plus WinRT WGC device & activation factories.
+/// Avoids recreating staging textures, WinRT IDirect3DDevice wrappers, and activation factories per capture,
+/// and prevents mid-capture reallocation on mixed-resolution multi-monitor setups.
+/// Clear via `reset()` on device loss / idle trim / shutdown.
 class WgcStagingCache {
 public:
+    struct WgcCaptureContext {
+        ID3D11Device* d3d = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice* winrt_dev = nullptr;
+        IGraphicsCaptureItemInterop* item_interop = nullptr;
+        ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2* pool_statics = nullptr;
+
+        [[nodiscard]] bool valid() const noexcept {
+            return d3d != nullptr && ctx != nullptr && winrt_dev != nullptr &&
+                   item_interop != nullptr && pool_statics != nullptr;
+        }
+    };
+
     WgcStagingCache() = default;
     WgcStagingCache(const WgcStagingCache&) = delete;
     WgcStagingCache& operator=(const WgcStagingCache&) = delete;
-    WgcStagingCache(WgcStagingCache&&) noexcept = default;
-    WgcStagingCache& operator=(WgcStagingCache&&) noexcept = default;
-    ~WgcStagingCache() = default;
+    WgcStagingCache(WgcStagingCache&&) = delete;
+    WgcStagingCache& operator=(WgcStagingCache&&) = delete;
+    ~WgcStagingCache() { reset(); }
 
     void reset() noexcept {
         entries_.clear();
+        wgc_detail::close_winrt_object(winrt_dev_.get());
+        winrt_dev_.reset();
+        item_interop_.reset();
+        pool_statics_.reset();
+        if (ctx_) {
+            ctx_->Flush();
+            ctx_.reset();
+        }
         device_ = nullptr;
+        ro_.reset();
+    }
+
+    /// Acquires (and caches) the WinRT `IDirect3DDevice` wrapper and WGC activation factories for `dev`.
+    [[nodiscard]] WgcCaptureContext acquire_wgc_context(ID3D11Device* dev) noexcept {
+        if (!dev) return {};
+        validate_device(dev);
+        if (!ro_) {
+            ro_.emplace(RO_INIT_SINGLETHREADED);
+            if (!ro_->ok()) {
+                ro_.reset();
+                return {};
+            }
+        }
+        if (!ctx_) {
+            dev->GetImmediateContext(&ctx_);
+            if (!ctx_) return {};
+            wil::com_ptr<ID3D10Multithread> mt;
+            if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&mt))) && mt) {
+                mt->SetMultithreadProtected(TRUE);
+            }
+        }
+        if (!winrt_dev_) {
+            wil::com_ptr<IDXGIDevice> dxgi_dev;
+            if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) || !dxgi_dev) return {};
+            wil::com_ptr<IInspectable> insp;
+            if (FAILED(CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev.get(), &insp)) || !insp) return {};
+            winrt_dev_ = insp.try_query<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
+            if (!winrt_dev_) return {};
+        }
+        if (!item_interop_) {
+            if (FAILED(wgc_detail::get_activation_factory(
+                    RuntimeClass_Windows_Graphics_Capture_GraphicsCaptureItem, item_interop_)) || !item_interop_) {
+                return {};
+            }
+        }
+        if (!pool_statics_) {
+            if (FAILED(wgc_detail::get_activation_factory(
+                    RuntimeClass_Windows_Graphics_Capture_Direct3D11CaptureFramePool, pool_statics_)) || !pool_statics_) {
+                return {};
+            }
+        }
+        return WgcCaptureContext{
+            .d3d = dev,
+            .ctx = ctx_.get(),
+            .winrt_dev = winrt_dev_.get(),
+            .item_interop = item_interop_.get(),
+            .pool_statics = pool_statics_.get(),
+        };
     }
 
     /// Acquires a single staging texture of at least `min_w x min_h` on `dev`.
@@ -158,6 +229,10 @@ private:
                 wil::com_ptr<ID3D11Device> owner;
                 entries_.front().tex->GetDevice(&owner);
                 if (owner.get() == dev) return;
+            } else if (ctx_) {
+                wil::com_ptr<ID3D11Device> owner;
+                ctx_->GetDevice(&owner);
+                if (owner.get() == dev) return;
             } else {
                 return;
             }
@@ -185,21 +260,26 @@ private:
         return e.tex.get();
     }
 
+    std::optional<wgc_detail::RoScope> ro_;
     ID3D11Device* device_ = nullptr;
+    wil::com_ptr<ID3D11DeviceContext> ctx_;
+    wil::com_ptr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> winrt_dev_;
+    wil::com_ptr<IGraphicsCaptureItemInterop> item_interop_;
+    wil::com_ptr<ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePoolStatics2> pool_statics_;
     std::vector<Entry> entries_;
 };
 
 /// Captures all monitors in `monitors` directly into GPU-only `ID3D11Texture2D` surfaces on `shared_d3d`
 /// without any CPU staging readback or dead-space allocation (used by `RegionOverlay` for zero-copy freezeframes).
 inline std::optional<std::vector<WgcGpuMonitorFrame>> wgc_capture_monitors_to_gpu(
-    std::span<const WgcMonitorRect> monitors, bool include_cursor, ID3D11Device* shared_d3d) {
+    std::span<const WgcMonitorRect> monitors, bool include_cursor, ID3D11Device* shared_d3d,
+    WgcStagingCache* staging_cache = nullptr) {
     if (!shared_d3d || monitors.empty()) return std::nullopt;
 
-    const wgc_detail::RoScope ro{RO_INIT_SINGLETHREADED};
-    if (!ro.ok()) return std::nullopt;
-
-    wgc_detail::WgcDevice dev;
-    if (!dev.init(shared_d3d, false)) return std::nullopt;
+    WgcStagingCache local_cache;
+    WgcStagingCache& cache = staging_cache ? *staging_cache : local_cache;
+    const WgcStagingCache::WgcCaptureContext wgc_ctx = cache.acquire_wgc_context(shared_d3d);
+    if (!wgc_ctx.valid()) return std::nullopt;
 
     struct Slot {
         WgcMonitorRect mon{};
@@ -213,9 +293,9 @@ inline std::optional<std::vector<WgcGpuMonitorFrame>> wgc_capture_monitors_to_gp
     const auto clear_tex_black = [&](ID3D11Texture2D* tex) noexcept {
         if (!tex) return;
         wil::com_ptr<ID3D11RenderTargetView> rtv;
-        if (SUCCEEDED(dev.d3d->CreateRenderTargetView(tex, nullptr, &rtv)) && rtv) {
+        if (SUCCEEDED(wgc_ctx.d3d->CreateRenderTargetView(tex, nullptr, &rtv)) && rtv) {
             constexpr std::array<float, 4> black = {0.0f, 0.0f, 0.0f, 1.0f};
-            dev.ctx->ClearRenderTargetView(rtv.get(), black.data());
+            wgc_ctx.ctx->ClearRenderTargetView(rtv.get(), black.data());
         }
     };
 
@@ -241,10 +321,12 @@ inline std::optional<std::vector<WgcGpuMonitorFrame>> wgc_capture_monitors_to_gp
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = static_cast<UINT>(D3D11_BIND_SHADER_RESOURCE) | static_cast<UINT>(D3D11_BIND_RENDER_TARGET);
-        if (FAILED(dev.d3d->CreateTexture2D(&td, nullptr, &s->dst_tex)) || !s->dst_tex) {
+        if (FAILED(wgc_ctx.d3d->CreateTexture2D(&td, nullptr, &s->dst_tex)) || !s->dst_tex) {
             continue;
         }
-        if (s->session.start(dev.winrt_dev.get(), m.hmon, include_cursor, 1, 0)) {
+        if (s->session.start(wgc_ctx.winrt_dev, m.hmon, include_cursor, 1, 0,
+                             ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                             false, wgc_ctx.item_interop, wgc_ctx.pool_statics)) {
             slots.push_back(std::move(s));
         }
     }
@@ -270,7 +352,7 @@ inline std::optional<std::vector<WgcGpuMonitorFrame>> wgc_capture_monitors_to_gp
                 }
                 if (cw > 0u && ch > 0u) {
                     const D3D11_BOX box{.left = 0, .top = 0, .front = 0, .right = cw, .bottom = ch, .back = 1};
-                    dev.ctx->CopySubresourceRegion(s->dst_tex.get(), 0, 0, 0, 0, tex, 0, &box);
+                    wgc_ctx.ctx->CopySubresourceRegion(s->dst_tex.get(), 0, 0, 0, 0, tex, 0, &box);
                 }
             });
             if (got) {
@@ -315,7 +397,6 @@ inline std::optional<std::vector<WgcGpuMonitorFrame>> wgc_capture_monitors_to_gp
         for (const auto& s : slots) s->session.stop();
     }
     slots.clear();
-    dev.reset();
     if (out.empty()) return std::nullopt;
     return out;
 }
@@ -332,11 +413,23 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
     const int vh = bounds.bottom - bounds.top;
     if (vw <= 0 || vh <= 0 || monitors.empty()) return std::nullopt;
 
-    const wgc_detail::RoScope ro{RO_INIT_SINGLETHREADED};
-    if (!ro.ok()) return std::nullopt;
-
-    wgc_detail::WgcDevice dev;
-    if (!dev.init(shared_d3d, false)) return std::nullopt;
+    WgcStagingCache local_staging_cache;
+    std::optional<wgc_detail::RoScope> owned_ro;
+    std::optional<wgc_detail::WgcDevice> owned_dev;
+    WgcStagingCache::WgcCaptureContext wgc_ctx{};
+    WgcStagingCache& cache = (staging_cache && shared_d3d) ? *staging_cache : local_staging_cache;
+    if (shared_d3d) {
+        wgc_ctx = cache.acquire_wgc_context(shared_d3d);
+        if (!wgc_ctx.valid()) return std::nullopt;
+    } else {
+        owned_ro.emplace(RO_INIT_SINGLETHREADED);
+        if (!owned_ro->ok()) return std::nullopt;
+        owned_dev.emplace();
+        if (!owned_dev->init(nullptr, false)) return std::nullopt;
+        wgc_ctx.d3d = owned_dev->d3d.get();
+        wgc_ctx.ctx = owned_dev->ctx.get();
+        wgc_ctx.winrt_dev = owned_dev->winrt_dev.get();
+    }
 
     struct Slot {
         WgcMonitorRect mon{};
@@ -372,7 +465,9 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
         s->dst_y = dst_y;
         s->req_w = req_w;
         s->req_h = req_h;
-        if (s->session.start(dev.winrt_dev.get(), m.hmon, include_cursor, 1, 0)) {
+        if (s->session.start(wgc_ctx.winrt_dev, m.hmon, include_cursor, 1, 0,
+                             ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                             false, wgc_ctx.item_interop, wgc_ctx.pool_statics)) {
             staging_sizes.emplace_back(req_w, req_h);
             slots.push_back(std::move(s));
         }
@@ -381,10 +476,8 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
 
     // Acquire per-slot staging textures upfront so mixed-resolution monitors never reallocate mid-capture
     // and ready GPU copies can be batched before blocking on `Map()`.
-    WgcStagingCache local_staging_cache;
-    WgcStagingCache& cache = (staging_cache && shared_d3d) ? *staging_cache : local_staging_cache;
     std::vector<ID3D11Texture2D*> slot_stagings;
-    if (!cache.acquire_many(dev.d3d.get(), staging_sizes, slot_stagings) || slot_stagings.size() != slots.size()) {
+    if (!cache.acquire_many(wgc_ctx.d3d, staging_sizes, slot_stagings) || slot_stagings.size() != slots.size()) {
         for (const auto& s : slots) s->session.stop();
         return std::nullopt;
     }
@@ -422,7 +515,7 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
                 if (cw == 0u || ch == 0u || !s->staging) return;
 
                 const D3D11_BOX box{.left = 0, .top = 0, .front = 0, .right = cw, .bottom = ch, .back = 1};
-                dev.ctx->CopySubresourceRegion(s->staging, 0, 0, 0, 0, tex, 0, &box);
+                wgc_ctx.ctx->CopySubresourceRegion(s->staging, 0, 0, 0, 0, tex, 0, &box);
                 s->cw = cw;
                 s->ch = ch;
                 s->copied = true;
@@ -439,12 +532,12 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
 
         // Phase 2: Flush queued GPU copies so DMA runs in parallel, then Map & copy each ready monitor.
         if (batch_copied > 0u) {
-            dev.ctx->Flush();
+            wgc_ctx.ctx->Flush();
             const size_t dst_stride = static_cast<size_t>(vw) * 4u;
             for (const auto& s : slots) {
                 if (!s->copied || s->done) continue;
                 D3D11_MAPPED_SUBRESOURCE mapped{};
-                if (SUCCEEDED(dev.ctx->Map(s->staging, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                if (SUCCEEDED(wgc_ctx.ctx->Map(s->staging, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
                     const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
                     for (UINT y = 0; y < s->ch; ++y) {
                         const auto* srow = reinterpret_cast<const uint32_t*>(src_base + (static_cast<size_t>(y) * mapped.RowPitch));
@@ -455,7 +548,7 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
                             drow[x] = srow[x] | 0xFF000000u;
                         }
                     }
-                    dev.ctx->Unmap(s->staging, 0);
+                    wgc_ctx.ctx->Unmap(s->staging, 0);
                     covered_rects.push_back(CaptureRect{
                         .left = s->dst_x,
                         .top = s->dst_y,
@@ -488,7 +581,7 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
     for (const auto& s : slots) s->session.stop();
     slots.clear();
     local_staging_cache.reset();
-    dev.reset();
+    if (owned_dev) owned_dev->reset();
 
     if (covered_rects.empty()) return std::nullopt;
     // Fill only actual uncovered dead-space (or timed-out/undersized monitor) rectangles — never the active pixels.

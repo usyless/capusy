@@ -359,7 +359,8 @@ inline std::optional<VirtualCapture> capture_virtual_screen(bool include_cursor 
 /// Captures all monitors directly into GPU-only `ID3D11Texture2D` surfaces on `shared_d3d`
 /// without any CPU readback or dead-space allocation (for `RegionOverlay` freezeframes).
 inline std::optional<VirtualGpuCapture> capture_virtual_screen_gpu(bool include_cursor,
-                                                                   ID3D11Device* shared_d3d) {
+                                                                   ID3D11Device* shared_d3d,
+                                                                   WgcStagingCache* staging_cache = nullptr) {
     if (!shared_d3d) return std::nullopt;
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -379,7 +380,7 @@ inline std::optional<VirtualGpuCapture> capture_virtual_screen_gpu(bool include_
     }
     if (wgc_mons.empty()) return std::nullopt;
 
-    auto frames = wgc_capture_monitors_to_gpu(wgc_mons, include_cursor, shared_d3d);
+    auto frames = wgc_capture_monitors_to_gpu(wgc_mons, include_cursor, shared_d3d, staging_cache);
     if (!frames || frames->empty()) return std::nullopt;
 
     VirtualGpuCapture out;
@@ -519,24 +520,37 @@ inline fs::path make_capture_path(const fs::path& dir, std::wstring_view ext, bo
 
 namespace detail {
 
-/// Zero-copy COM `IStream` backed directly by a `std::vector<uint8_t>` so WIC encodes straight
-/// into the output vector without intermediate `HGLOBAL` reallocations or a final `memcpy`.
-class VectorStream final : public IStream {
+/// Zero-copy COM `IStream` backed directly by a non-zero-initializing `ui::ByteBuffer`
+/// (optionally acquired from a `ui::ByteBufferPool`) so WIC encodes straight into pooled memory
+/// without intermediate `HGLOBAL` copies, redundant zero-init, or pinned slack capacity.
+class ByteBufferStream final : public IStream {
 public:
     static constexpr size_t MAX_BYTES = 512ull << 20u;
 
-    explicit VectorStream(size_t initial_reserve = 0) {
+    explicit ByteBufferStream(size_t initial_reserve = 0, ui::ByteBufferPool* pool = nullptr) {
         if (initial_reserve > 0 && initial_reserve <= MAX_BYTES) {
-            buf_.reserve(initial_reserve);
+            if (pool) {
+                buf_ = pool->acquire(initial_reserve);
+                buf_.clear();
+            } else {
+                buf_.reserve(initial_reserve);
+            }
         }
     }
-    VectorStream(const VectorStream&) = delete;
-    VectorStream& operator=(const VectorStream&) = delete;
-    VectorStream(VectorStream&&) = delete;
-    VectorStream& operator=(VectorStream&&) = delete;
+    ByteBufferStream(const ByteBufferStream&) = delete;
+    ByteBufferStream& operator=(const ByteBufferStream&) = delete;
+    ByteBufferStream(ByteBufferStream&&) = delete;
+    ByteBufferStream& operator=(ByteBufferStream&&) = delete;
 
-    [[nodiscard]] std::vector<uint8_t> take_bytes() noexcept {
+    [[nodiscard]] ui::ByteBuffer take_bytes(bool compact_slack = true) {
         pos_ = 0;
+        if (compact_slack && !buf_.empty() && buf_.capacity() > buf_.size()) {
+            const size_t slack = buf_.capacity() - buf_.size();
+            if (slack > (256ull << 10u) && slack > (buf_.size() / 8u)) {
+                // Shrink to exact size and recycle the oversized pooled scratch buffer immediately.
+                buf_.shrink_to_fit();
+            }
+        }
         return std::move(buf_);
     }
 
@@ -581,21 +595,21 @@ public:
         const size_t end_pos = pos_ + cb;
         const auto* src = static_cast<const uint8_t*>(pv);
         try {
-            if (pos_ == buf_.size()) {
-                // Fast path: sequential append avoids zero-initializing newly grown bytes before memcpy.
-                buf_.insert(buf_.end(), src, src + cb);
-            } else if (end_pos <= buf_.size()) {
-                std::memcpy(buf_.data() + pos_, src, cb);
-            } else {
-                const size_t overwrite = (pos_ < buf_.size()) ? (buf_.size() - pos_) : 0u;
-                if (overwrite > 0u) {
-                    std::memcpy(buf_.data() + pos_, src, overwrite);
-                }
-                if (pos_ > buf_.size()) {
-                    buf_.resize(pos_, 0u);
-                }
-                buf_.insert(buf_.end(), src + overwrite, src + cb);
+            if (end_pos > buf_.capacity()) {
+                const size_t grow_step = std::max<size_t>(buf_.capacity() / 2u, 64ull << 10u);
+                const size_t grown = (buf_.capacity() > MAX_BYTES - grow_step)
+                    ? MAX_BYTES
+                    : std::min<size_t>(MAX_BYTES, std::max<size_t>(end_pos, buf_.capacity() + grow_step));
+                buf_.reserve(grown);
             }
+            if (pos_ > buf_.size()) {
+                const size_t old_size = buf_.size();
+                buf_.resize(end_pos);
+                std::memset(buf_.data() + old_size, 0, pos_ - old_size);
+            } else if (end_pos > buf_.size()) {
+                buf_.resize(end_pos);
+            }
+            std::memcpy(buf_.data() + pos_, src, cb);
         } catch (...) {
             return E_OUTOFMEMORY;
         }
@@ -621,8 +635,16 @@ public:
 
     IFACEMETHODIMP SetSize(ULARGE_INTEGER libNewSize) noexcept override {
         if (libNewSize.QuadPart > MAX_BYTES) return STG_E_MEDIUMFULL;
+        const auto new_size = static_cast<size_t>(libNewSize.QuadPart);
         try {
-            buf_.resize(static_cast<size_t>(libNewSize.QuadPart));
+            const size_t old_size = buf_.size();
+            if (new_size > buf_.capacity()) {
+                buf_.reserve(new_size);
+            }
+            buf_.resize(new_size);
+            if (new_size > old_size) {
+                std::memset(buf_.data() + old_size, 0, new_size - old_size);
+            }
         } catch (...) {
             return E_OUTOFMEMORY;
         }
@@ -662,36 +684,17 @@ public:
     }
 
 private:
-    ~VectorStream() = default;
+    ~ByteBufferStream() = default;
 
     std::atomic<ULONG> ref_count_{1};
-    std::vector<uint8_t> buf_;
+    ui::ByteBuffer buf_;
     size_t pos_ = 0;
 };
 
-} // namespace detail
-
-/// Encodes an opaque 32bpp BGRA raster into an in-memory byte buffer via WIC (PNG, JPEG, BMP, TIFF),
-/// without touching the filesystem. Streams 24bpp BGR in L2-cache-friendly strips via `WritePixels()`
-/// (eliminating full-frame `CreateBitmapFromMemory` copies and 33% redundant opaque alpha bytes)
-/// directly into a pre-reserved `VectorStream`.
-[[nodiscard]] inline std::optional<std::vector<uint8_t>> encode_raster_image(
-    const ui::Raster& raster, ImageFormat format = ImageFormat::Png,
-    int quality = 90, IWICImagingFactory* shared_wic = nullptr,
-    ui::ByteBuffer* scratch = nullptr) {
-    if (raster.w == 0u || raster.h == 0u ||
-        raster.w > ((std::numeric_limits<UINT>::max() - 3u) / 4u) ||
-        raster.pixels.size() < static_cast<size_t>(raster.w) * raster.h * 4u) {
-        return std::nullopt;
-    }
-    wil::com_ptr<IWICImagingFactory> owned_wic;
-    IWICImagingFactory* wic = shared_wic;
-    if (!wic) {
-        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&owned_wic)))) {
-            return std::nullopt;
-        }
-        wic = owned_wic.get();
-    }
+[[nodiscard]] inline bool encode_raster_to_wic_stream(
+    const ui::Raster& raster, IWICImagingFactory* wic, IWICStream* stream,
+    ImageFormat format, int quality, ui::ByteBuffer* scratch) {
+    if (!wic || !stream) return false;
 
     GUID container = GUID_ContainerFormatPng;
     switch (format) {
@@ -701,25 +704,14 @@ private:
         case ImageFormat::Tiff: container = GUID_ContainerFormatTiff; break;
     }
 
-    const UINT bgr_stride = ((raster.w * 3u) + 3u) & ~3u;
-    const size_t raw_bgr_bytes = static_cast<size_t>(bgr_stride) * raster.h;
-    const size_t est_reserve = (format == ImageFormat::Bmp)
-        ? (raw_bgr_bytes + 128u)
-        : std::clamp<size_t>(raw_bgr_bytes / 6u, 64ull << 10u, 8ull << 20u);
-    wil::com_ptr<detail::VectorStream> mem_stream;
-    mem_stream.attach(new (std::nothrow) detail::VectorStream(est_reserve));
-    if (!mem_stream) return std::nullopt;
-
-    wil::com_ptr<IWICStream> stream;
-    if (FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromIStream(mem_stream.get()))) return std::nullopt;
     wil::com_ptr<IWICBitmapEncoder> enc;
-    if (FAILED(wic->CreateEncoder(container, nullptr, &enc)) || FAILED(enc->Initialize(stream.get(), WICBitmapEncoderNoCache))) {
-        return std::nullopt;
+    if (FAILED(wic->CreateEncoder(container, nullptr, &enc)) || FAILED(enc->Initialize(stream, WICBitmapEncoderNoCache))) {
+        return false;
     }
 
     wil::com_ptr<IWICBitmapFrameEncode> frame;
     wil::com_ptr<IPropertyBag2> props;
-    if (FAILED(enc->CreateNewFrame(&frame, &props))) return std::nullopt;
+    if (FAILED(enc->CreateNewFrame(&frame, &props))) return false;
 
     if (format == ImageFormat::Png && props) {
         PROPBAG2 opt{};
@@ -750,14 +742,15 @@ private:
         }
     }
 
-    if (FAILED(frame->Initialize(props.get()))) return std::nullopt;
-    if (FAILED(frame->SetSize(raster.w, raster.h))) return std::nullopt;
+    if (FAILED(frame->Initialize(props.get()))) return false;
+    if (FAILED(frame->SetSize(raster.w, raster.h))) return false;
 
     // All capusy screenshots are 100% opaque, so 24bpp BGR avoids encoding 33% redundant alpha bytes
     // across PNG, JPEG, BMP, and TIFF.
     WICPixelFormatGUID negotiated = GUID_WICPixelFormat24bppBGR;
-    if (FAILED(frame->SetPixelFormat(&negotiated))) return std::nullopt;
+    if (FAILED(frame->SetPixelFormat(&negotiated))) return false;
 
+    const UINT bgr_stride = ((raster.w * 3u) + 3u) & ~3u;
     const size_t src_stride = static_cast<size_t>(raster.w) * 4u;
 
     if (negotiated == GUID_WICPixelFormat24bppBGR) {
@@ -779,14 +772,14 @@ private:
             }
             const UINT strip_bytes = rows * bgr_stride;
             if (FAILED(frame->WritePixels(rows, bgr_stride, strip_bytes, strip_buf.data()))) {
-                return std::nullopt;
+                return false;
             }
         }
     } else if (negotiated == GUID_WICPixelFormat32bppBGRA) {
         const UINT stride32 = raster.w * 4u;
         const UINT buf_size32 = static_cast<UINT>(static_cast<size_t>(stride32) * raster.h);
         if (FAILED(frame->WritePixels(raster.h, stride32, buf_size32, const_cast<BYTE*>(raster.pixels.data())))) {
-            return std::nullopt;
+            return false;
         }
     } else {
         const UINT stride32 = raster.w * 4u;
@@ -794,22 +787,64 @@ private:
         wil::com_ptr<IWICBitmap> src_bmp;
         if (FAILED(wic->CreateBitmapFromMemory(raster.w, raster.h, GUID_WICPixelFormat32bppBGRA, stride32, buf_size32,
                                                const_cast<BYTE*>(raster.pixels.data()), &src_bmp))) {
-            return std::nullopt;
+            return false;
         }
         wil::com_ptr<IWICFormatConverter> conv;
         if (FAILED(wic->CreateFormatConverter(&conv)) ||
             FAILED(conv->Initialize(src_bmp.get(), negotiated, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-            return std::nullopt;
+            return false;
         }
-        if (FAILED(frame->WriteSource(conv.get(), nullptr))) return std::nullopt;
+        if (FAILED(frame->WriteSource(conv.get(), nullptr))) return false;
     }
 
-    if (FAILED(frame->Commit()) || FAILED(enc->Commit())) return std::nullopt;
-    frame.reset();
-    enc.reset();
+    return SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
+}
+
+} // namespace detail
+
+/// Encodes an opaque 32bpp BGRA raster into an in-memory `ui::ByteBuffer` via WIC (PNG, JPEG, BMP, TIFF),
+/// without touching the filesystem. Streams 24bpp BGR in L2-cache-friendly strips via `WritePixels()`
+/// directly into a pooled `ByteBufferStream` and compacts large unused slack capacity before returning.
+[[nodiscard]] inline std::optional<ui::ByteBuffer> encode_raster_image(
+    const ui::Raster& raster, ImageFormat format = ImageFormat::Png,
+    int quality = 90, IWICImagingFactory* shared_wic = nullptr,
+    ui::ByteBuffer* scratch = nullptr,
+    ui::ByteBufferPool* buffer_pool = nullptr) {
+    if (raster.w == 0u || raster.h == 0u ||
+        raster.w > ((std::numeric_limits<UINT>::max() - 3u) / 4u) ||
+        raster.pixels.size() < static_cast<size_t>(raster.w) * raster.h * 4u) {
+        return std::nullopt;
+    }
+    wil::com_ptr<IWICImagingFactory> owned_wic;
+    IWICImagingFactory* wic = shared_wic;
+    if (!wic) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&owned_wic)))) {
+            return std::nullopt;
+        }
+        wic = owned_wic.get();
+    }
+
+    const UINT bgr_stride = ((raster.w * 3u) + 3u) & ~3u;
+    const size_t raw_bgr_bytes = static_cast<size_t>(bgr_stride) * raster.h;
+    size_t est_reserve = 0;
+    switch (format) {
+        case ImageFormat::Bmp: est_reserve = raw_bgr_bytes + 128u; break;
+        case ImageFormat::Tiff: est_reserve = raw_bgr_bytes + 4096u; break;
+        case ImageFormat::Png: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 3u, 64ull << 10u, 16ull << 20u); break;
+        case ImageFormat::Jpeg: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 6u, 64ull << 10u, 8ull << 20u); break;
+    }
+    wil::com_ptr<detail::ByteBufferStream> mem_stream;
+    mem_stream.attach(new (std::nothrow) detail::ByteBufferStream(est_reserve, buffer_pool));
+    if (!mem_stream) return std::nullopt;
+
+    wil::com_ptr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromIStream(mem_stream.get()))) return std::nullopt;
+    if (!detail::encode_raster_to_wic_stream(raster, wic, stream.get(), format, quality, scratch)) {
+        return std::nullopt;
+    }
     stream.reset();
 
-    std::vector<uint8_t> out = mem_stream->take_bytes();
+    ui::ByteBuffer out = mem_stream->take_bytes(true);
     if (out.empty()) return std::nullopt;
     return out;
 }
@@ -823,20 +858,64 @@ private:
     return usylibpp::windows::fs::write_file_bytes(path.c_str(), sv);
 }
 
-/// Encodes a 32bpp BGRA raster in memory and writes it to `path`, optionally returning file size in bytes.
+/// Encodes a 32bpp BGRA raster directly to `path` via a WIC file stream (zero full-file RAM buffering
+/// for large BMP/TIFF/JPEG outputs), optionally returning the written file size in bytes.
 inline bool save_raster_image(const ui::Raster& raster, const fs::path& path, ImageFormat format = ImageFormat::Png,
-                              int quality = 90, uint64_t* out_size = nullptr, IWICImagingFactory* shared_wic = nullptr) {
-    auto encoded = encode_raster_image(raster, format, quality, shared_wic);
-    if (!encoded) return false;
-    if (!write_encoded_image_file(path, *encoded)) return false;
-    if (out_size) *out_size = static_cast<uint64_t>(encoded->size());
+                              int quality = 90, uint64_t* out_size = nullptr, IWICImagingFactory* shared_wic = nullptr,
+                              ui::ByteBuffer* scratch = nullptr) {
+    if (raster.w == 0u || raster.h == 0u ||
+        raster.w > ((std::numeric_limits<UINT>::max() - 3u) / 4u) ||
+        raster.pixels.size() < static_cast<size_t>(raster.w) * raster.h * 4u) {
+        return false;
+    }
+    std::error_code ec;
+    if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
+
+    wil::com_ptr<IWICImagingFactory> owned_wic;
+    IWICImagingFactory* wic = shared_wic;
+    if (!wic) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&owned_wic)))) {
+            return false;
+        }
+        wic = owned_wic.get();
+    }
+
+    wil::com_ptr<IWICStream> stream;
+    if (FAILED(wic->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) {
+        return false;
+    }
+
+    const bool ok = detail::encode_raster_to_wic_stream(raster, wic, stream.get(), format, quality, scratch);
+    uint64_t written_size = 0;
+    if (ok && out_size) {
+        STATSTG stg{};
+        if (SUCCEEDED(stream->Stat(&stg, STATFLAG_NONAME))) {
+            written_size = stg.cbSize.QuadPart;
+        }
+    }
+    stream.reset();
+
+    if (!ok) {
+        std::error_code rm_ec;
+        fs::remove(path, rm_ec);
+        return false;
+    }
+    if (out_size) {
+        if (written_size == 0u) {
+            std::error_code sz_ec;
+            const auto fsz = fs::file_size(path, sz_ec);
+            if (!sz_ec) written_size = static_cast<uint64_t>(fsz);
+        }
+        *out_size = written_size;
+    }
     return true;
 }
 
 /// Encodes a 32bpp BGRA raster to PNG via WIC, optionally returning file size in bytes.
 inline bool save_raster_png(const ui::Raster& raster, const fs::path& path, uint64_t* out_size = nullptr,
-                            IWICImagingFactory* shared_wic = nullptr) {
-    return save_raster_image(raster, path, ImageFormat::Png, 100, out_size, shared_wic);
+                            IWICImagingFactory* shared_wic = nullptr, ui::ByteBuffer* scratch = nullptr) {
+    return save_raster_image(raster, path, ImageFormat::Png, 100, out_size, shared_wic, scratch);
 }
 
 } // namespace capusy

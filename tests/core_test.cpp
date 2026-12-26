@@ -15,6 +15,7 @@
 #include <capusy/ui/fit.hpp>
 #include <capusy/ui/flow.hpp>
 #include <capusy/ui/window_bounds.hpp>
+#include <usylibpp/files.hpp>
 #include <usylibpp/ui/tooltip.hpp>
 #include <usylibpp/util/byte_buffer.hpp>
 
@@ -1346,6 +1347,27 @@ static void test_capture_pipeline_state() {
         CHECK(st.wait_encoded(0u).empty());
         CHECK(!st.wait_saved(0u));
     }
+    // 5. Direct-to-disk streaming (non-PNG) marks both encoded and saved with no RAM buffer
+    {
+        CapturePipelineState st;
+        st.path = L"C:\\captures\\shot.bmp";
+        st.has_png_format = false;
+        st.publish_saved_directly(true);
+        CHECK(st.is_encoded() && st.is_saved() && st.is_saved_ok());
+        CHECK(st.wait_saved(0u));
+        CHECK(!st.acquire_encoded(0u));
+        CHECK(st.wait_encoded(0u).empty());
+        CHECK(st.trim_encoded_if_saved());
+    }
+    {
+        CapturePipelineState st;
+        st.path = L"C:\\captures\\fail.tiff";
+        st.has_png_format = false;
+        st.publish_saved_directly(false);
+        CHECK(st.is_encoded() && st.is_saved() && !st.is_saved_ok());
+        CHECK(!st.wait_saved(0u));
+        CHECK(!st.trim_encoded_if_saved());
+    }
 }
 
 static void test_byte_buffer_and_pool() {
@@ -1421,6 +1443,42 @@ static void test_byte_buffer_and_pool() {
         }
         CHECK(survivor.size() == 2048u && survivor[0] == 0xABu);
     }
+
+    // 3. reserve() preserves prefix, avoids shrinking size, and recycles prior pooled storage on growth
+    {
+        auto pool = ByteBufferPool::create(1024u, 2u, 32768u);
+        ByteBuffer b = pool->acquire(2048u);
+        b.clear();
+        CHECK(b.empty() && b.capacity() == 2048u);
+        b.resize(4u);
+        b[0] = 10u; b[1] = 20u; b[2] = 30u; b[3] = 40u;
+        b.reserve(4096u);
+        CHECK(b.size() == 4u && b.capacity() == 4096u);
+        CHECK(b[0] == 10u && b[1] == 20u && b[2] == 30u && b[3] == 40u);
+        // Old 2048-byte storage was recycled into the pool when reserve() grew it
+        CHECK(pool->cached_count() == 1u && pool->cached_bytes() == 2048u);
+        // shrink_to_fit() recycles the 4096-byte storage back to pool and keeps exact 4 bytes
+        b.shrink_to_fit();
+        CHECK(b.size() == 4u && b.capacity() == 4u && b[3] == 40u);
+        CHECK(pool->cached_count() == 2u && pool->cached_bytes() == 6144u);
+    }
+
+    // 4. usylibpp::files::read_as_bytes with resize_and_overwrite (empty + non-empty)
+    {
+        const fs::path tmp_dir = fs::temp_directory_path() / L"capusy_test_read_bytes";
+        std::error_code ec;
+        fs::create_directories(tmp_dir, ec);
+        const fs::path empty_f = tmp_dir / L"empty.bin";
+        const fs::path data_f = tmp_dir / L"data.bin";
+        CHECK(usylibpp::files::write(empty_f, std::string_view{}));
+        const std::string payload{"\x89PNG\r\n\x1a\nhello\0world", 19};
+        CHECK(usylibpp::files::write(data_f, std::string_view{payload}));
+        const auto got_empty = usylibpp::files::read_as_bytes(empty_f);
+        CHECK(got_empty && got_empty->empty());
+        const auto got_data = usylibpp::files::read_as_bytes(data_f);
+        CHECK(got_data && *got_data == payload);
+        fs::remove_all(tmp_dir, ec);
+    }
 }
 
 static void test_dead_space_and_bgr_conversion() {
@@ -1469,8 +1527,8 @@ static void test_dead_space_and_bgr_conversion() {
         CHECK(dead.size() == 1u && dead[0] == (CaptureRect{0, 0, 100, 50}));
     }
 
-    // 6. BGRA -> 24bpp BGR row conversion across unrolled (4px) + tail pixels + DWORD padding zeroing
-    for (uint32_t w : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 9u}) {
+    // 6. BGRA -> 24bpp BGR row conversion across SSSE3 (16px) + unrolled (4px) + tail pixels + DWORD padding zeroing
+    for (uint32_t w : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 9u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u}) {
         std::vector<uint8_t> src(static_cast<size_t>(w) * 4u);
         for (uint32_t x = 0; x < w; ++x) {
             src[(x * 4u) + 0u] = static_cast<uint8_t>((x * 13u) + 1u);
@@ -1479,7 +1537,8 @@ static void test_dead_space_and_bgr_conversion() {
             src[(x * 4u) + 3u] = 0xFFu;
         }
         const uint32_t stride = ((w * 3u) + 3u) & ~3u;
-        std::vector<uint8_t> dst(stride, 0xCCu);
+        // Include 16-byte trailing guard sentinel to verify zero out-of-bounds writes
+        std::vector<uint8_t> dst(static_cast<size_t>(stride) + 16u, 0xCCu);
         convert_bgra_row_to_bgr24(src.data(), dst.data(), w, stride);
         for (uint32_t x = 0; x < w; ++x) {
             CHECK(dst[(x * 3u) + 0u] == src[(x * 4u) + 0u]);
@@ -1488,6 +1547,9 @@ static void test_dead_space_and_bgr_conversion() {
         }
         for (uint32_t p = w * 3u; p < stride; ++p) {
             CHECK(dst[p] == 0u);
+        }
+        for (size_t g = stride; g < dst.size(); ++g) {
+            CHECK(dst[g] == 0xCCu);
         }
     }
 }

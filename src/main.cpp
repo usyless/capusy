@@ -69,6 +69,7 @@ struct DiskWriteJob {
     std::shared_ptr<CapturePipelineState> state;
     fs::path path;
     CaptureEntry entry;
+    bool file_already_written = false;
 };
 
 class CapusyApp {
@@ -278,6 +279,10 @@ private:
     void trigger_full_screenshot() {
         // Immediate capture with zero rate limits! Keep the shared GPU device warm so WGC and ToastWindow reuse it.
         if (!sh_.gfx.ensure_device(nullptr)) return;
+        // Return any already-saved clipboard Raster buffer to `capture_pool` before acquiring a new capture buffer.
+        if (sh_.settings.auto_copy_clipboard) {
+            sh_.clipboard_tracker.trim_all();
+        }
         WindowInfo win_info = foreground_window_info();
         auto cap = capture_virtual_screen(sh_.settings.capture_cursor, sh_.gfx.d3d(), &sh_.wgc_staging, sh_.capture_pool.get());
         if (!cap) {
@@ -476,7 +481,7 @@ private:
 
         bool copied = false;
         if (sh_.settings.auto_copy_clipboard) {
-            copied = copy_capture_to_clipboard(res.path.wstring(), false, nullptr, &sh_.clipboard_tracker);
+            copied = copy_capture_to_clipboard(res.path.wstring(), false, nullptr, &sh_.clipboard_tracker, sh_.capture_pool);
         }
         if (history_win_->visible()) history_win_->reload_entries(false);
         if (sh_.settings.show_corner_toast) {
@@ -515,23 +520,39 @@ private:
                     encode_queue_.pop_front();
                 }
 
-                auto encoded = job.raster
-                    ? encode_raster_image(*job.raster, job.image_format, job.image_quality, wic.get(), &encode_scratch)
-                    : std::nullopt;
                 const uint32_t cap_w = job.raster ? job.raster->w : 0u;
                 const uint32_t cap_h = job.raster ? job.raster->h : 0u;
-                job.raster.reset();
+                const bool need_memory_png = (job.image_format == ImageFormat::Png);
 
-                if (!encoded || encoded->empty()) {
-                    if (job.state) job.state->publish_encoded({}, false);
+                uint64_t byte_size = 0;
+                bool ok = false;
+                if (need_memory_png) {
+                    auto encoded = job.raster
+                        ? encode_raster_image(*job.raster, job.image_format, job.image_quality, wic.get(), &encode_scratch, sh_.capture_pool.get())
+                        : std::nullopt;
+                    job.raster.reset();
+                    if (encoded && !encoded->empty()) {
+                        byte_size = static_cast<uint64_t>(encoded->size());
+                        if (job.state) job.state->publish_encoded(std::move(*encoded), true);
+                        ok = true;
+                    } else if (job.state) {
+                        job.state->publish_encoded({}, false);
+                    }
+                } else {
+                    // Non-PNG formats (BMP, TIFF, JPEG) are never read from RAM by the clipboard:
+                    // stream directly to disk to avoid 25-50 MiB transient buffers.
+                    ok = job.raster && save_raster_image(*job.raster, job.path, job.image_format, job.image_quality,
+                                                         &byte_size, wic.get(), &encode_scratch);
+                    job.raster.reset();
+                    if (job.state) job.state->publish_saved_directly(ok);
+                }
+
+                if (!ok) {
                     sh_.call([this, job_id = job.job_id] {
                         on_screenshot_saved(job_id, {}, 0, false);
                     });
                     continue;
                 }
-
-                const auto byte_size = static_cast<uint64_t>(encoded->size());
-                if (job.state) job.state->publish_encoded(std::move(*encoded), true);
 
                 DiskWriteJob djob;
                 djob.job_id = job.job_id;
@@ -547,6 +568,7 @@ private:
                 djob.entry.window_title = std::move(job.window_info.title);
                 djob.entry.process_name = std::move(job.window_info.process_name);
                 djob.entry.format = std::string{image_format_label_utf8(job.image_format)};
+                djob.file_already_written = !need_memory_png;
 
                 {
                     const std::scoped_lock lk{disk_mx_};
@@ -568,9 +590,12 @@ private:
                     disk_queue_.pop_front();
                 }
 
-                const auto bytes = job.state ? job.state->acquire_encoded(0u) : std::shared_ptr<const std::vector<uint8_t>>{};
-                const bool saved = bytes && !bytes->empty() && write_encoded_image_file(job.path, *bytes);
-                if (job.state) job.state->publish_saved(saved);
+                bool saved = job.file_already_written;
+                if (!saved) {
+                    const auto bytes = job.state ? job.state->acquire_encoded(0u) : std::shared_ptr<const usylibpp::ByteBuffer>{};
+                    saved = bytes && !bytes->empty() && write_encoded_image_file(job.path, *bytes);
+                    if (job.state) job.state->publish_saved(saved);
+                }
 
                 int64_t entry_id = 0;
                 if (saved) {
@@ -686,7 +711,7 @@ private:
 
         // 4. Put the in-memory capture on the clipboard immediately (instant CF_DIB, zero Shell/disk stalls).
         if (auto_copy) {
-            const bool copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker);
+            const bool copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker, sh_.capture_pool);
             if (sh_.settings.show_corner_toast) {
                 toast_win_->update_capture_copied(job_id, copied);
             }

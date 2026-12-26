@@ -2,7 +2,10 @@
 
 #include "string_helpers.hpp"
 
+#include <usylibpp/util/byte_buffer.hpp>
+
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -14,6 +17,16 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+#include <tmmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#elif defined(__GNUC__) || defined(__clang__)
+#include <cpuid.h>
+#endif
+#define CAPUSY_X86_SIMD 1
+#endif
 
 namespace capusy {
 
@@ -231,12 +244,12 @@ struct CapturePipelineState {
     std::wstring path;
     bool has_png_format = false;
 
-    void publish_encoded(std::vector<uint8_t> bytes, bool ok) {
-        std::shared_ptr<const std::vector<uint8_t>> next;
+    void publish_encoded(usylibpp::ByteBuffer bytes, bool ok) {
+        std::shared_ptr<const usylibpp::ByteBuffer> next;
         if (ok && !bytes.empty()) {
-            next = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+            next = std::make_shared<const usylibpp::ByteBuffer>(std::move(bytes));
         }
-        std::shared_ptr<const std::vector<uint8_t>> drop;
+        std::shared_ptr<const usylibpp::ByteBuffer> drop;
         {
             const std::scoped_lock lk{mx_};
             drop = std::move(encoded_bytes_);
@@ -252,7 +265,7 @@ struct CapturePipelineState {
     }
 
     void publish_saved(bool ok) {
-        std::shared_ptr<const std::vector<uint8_t>> drop;
+        std::shared_ptr<const usylibpp::ByteBuffer> drop;
         {
             const std::scoped_lock lk{mx_};
             disk_ok_ = ok;
@@ -264,9 +277,24 @@ struct CapturePipelineState {
         cv_.notify_all();
     }
 
+    /// Marks a capture that streamed directly to disk (non-PNG formats where clipboard never needs
+    /// in-memory encoded bytes) as both encoded and saved in one step.
+    void publish_saved_directly(bool ok) noexcept {
+        std::shared_ptr<const usylibpp::ByteBuffer> drop;
+        {
+            const std::scoped_lock lk{mx_};
+            drop = std::move(encoded_bytes_);
+            encode_ok_ = ok;
+            encode_done_ = true;
+            disk_ok_ = ok;
+            disk_done_ = true;
+        }
+        cv_.notify_all();
+    }
+
     /// Waits up to `timeout_ms` for in-memory encoding to finish and returns a shared handle to the
     /// immutable encoded bytes (nullptr if encoding failed, timed out, or bytes were trimmed after disk save).
-    [[nodiscard]] std::shared_ptr<const std::vector<uint8_t>> acquire_encoded(uint32_t timeout_ms = 5000u) const {
+    [[nodiscard]] std::shared_ptr<const usylibpp::ByteBuffer> acquire_encoded(uint32_t timeout_ms = 5000u) const {
         std::unique_lock lk{mx_};
         if (!encode_done_) {
             (void)cv_.wait_for(lk, std::chrono::milliseconds{timeout_ms}, [&] { return encode_done_; });
@@ -313,7 +341,7 @@ struct CapturePipelineState {
     /// Releases the in-memory encoded bytes once the file has been successfully flushed to disk.
     /// Returns true if the capture is safely on disk, false if still saving or save failed.
     bool trim_encoded_if_saved() noexcept {
-        std::shared_ptr<const std::vector<uint8_t>> drop;
+        std::shared_ptr<const usylibpp::ByteBuffer> drop;
         {
             const std::scoped_lock lk{mx_};
             if (!disk_done_ || !disk_ok_) return false;
@@ -325,7 +353,7 @@ struct CapturePipelineState {
 private:
     mutable std::mutex mx_;
     mutable std::condition_variable cv_;
-    std::shared_ptr<const std::vector<uint8_t>> encoded_bytes_;
+    std::shared_ptr<const usylibpp::ByteBuffer> encoded_bytes_;
     bool encode_done_ = false;
     bool encode_ok_ = false;
     bool disk_done_ = false;
@@ -446,10 +474,67 @@ inline void fill_dead_space_opaque_black(uint8_t* pixels, int width, int height,
     }
 }
 
+#ifdef CAPUSY_X86_SIMD
+namespace detail {
+
+[[nodiscard]] inline bool cpu_supports_ssse3() noexcept {
+    static const bool supported = [] noexcept -> bool {
+#ifdef _MSC_VER
+        std::array<int, 4> regs{};
+        __cpuid(regs.data(), 1);
+        return (static_cast<unsigned int>(regs[2]) & (1u << 9u)) != 0u;
+#else
+        unsigned int eax = 0;
+        unsigned int ebx = 0;
+        unsigned int ecx = 0;
+        unsigned int edx = 0;
+        if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0) return false;
+        return (ecx & (1u << 9u)) != 0u;
+#endif
+    }();
+    return supported;
+}
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("ssse3")))
+#endif
+inline uint32_t convert_bgra_row_to_bgr24_ssse3(const uint8_t* src_bgra, uint8_t* dst_bgr,
+                                                uint32_t width) noexcept {
+    const __m128i shuf = _mm_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    uint32_t x = 0;
+    for (; x + 16u <= width; x += 16u) {
+        const uint8_t* s = src_bgra + (static_cast<size_t>(x) * 4u);
+        uint8_t* d = dst_bgr + (static_cast<size_t>(x) * 3u);
+        const __m128i p0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)), shuf);
+        const __m128i p1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16)), shuf);
+        const __m128i p2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32)), shuf);
+        const __m128i p3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48)), shuf);
+
+        const __m128i out0 = _mm_or_si128(p0, _mm_slli_si128(p1, 12));
+        const __m128i out1 = _mm_or_si128(_mm_srli_si128(p1, 4), _mm_slli_si128(p2, 8));
+        const __m128i out2 = _mm_or_si128(_mm_srli_si128(p2, 8), _mm_slli_si128(p3, 4));
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d), out0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), out1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), out2);
+    }
+    return x;
+}
+
+} // namespace detail
+#endif
+
 /// Converts one scanline of 32bpp BGRA pixels to 24bpp BGR, zeroing any trailing row-stride padding bytes.
+/// Uses SSSE3 `pshufb` (16 pixels -> 48 bytes per iteration) when available, with scalar fallback for tails.
 inline void convert_bgra_row_to_bgr24(const uint8_t* src_bgra, uint8_t* dst_bgr,
                                       uint32_t width, uint32_t dst_stride) noexcept {
     uint32_t x = 0;
+#ifdef CAPUSY_X86_SIMD
+    if (width >= 16u && detail::cpu_supports_ssse3()) {
+        x = detail::convert_bgra_row_to_bgr24_ssse3(src_bgra, dst_bgr, width);
+    }
+#endif
     for (; x + 4u <= width; x += 4u) {
         const uint8_t* s = src_bgra + (static_cast<size_t>(x) * 4u);
         uint8_t* d = dst_bgr + (static_cast<size_t>(x) * 3u);
