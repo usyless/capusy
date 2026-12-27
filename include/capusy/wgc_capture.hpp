@@ -2,6 +2,7 @@
 
 #include "capture_logic.hpp"
 #include "common.hpp"
+#include "recording_logic.hpp"
 #include "ui/preview_math.hpp"
 #include "ui/thumbs.hpp"
 
@@ -644,9 +645,15 @@ public:
     WgcRegionSurface& operator=(WgcRegionSurface&&) = delete;
     ~WgcRegionSurface() { shutdown(); }
 
+    struct Nv12FrameRef {
+        ID3D11Texture2D* tex = nullptr;
+        size_t slot_idx = 0;
+    };
+
     bool init(RECT region, std::span<const WgcMonitorRect> all_monitors,
               uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h,
-              bool include_cursor, uint32_t target_fps, std::string& err) {
+              bool include_cursor, uint32_t target_fps, std::string& err,
+              bool report_dirty_regions = false) {
         shutdown();
         region_ = region;
         src_w_ = src_w;
@@ -682,10 +689,8 @@ public:
             dev_.ctx->ClearRenderTargetView(rtv.get(), black.data());
         }
 
-        // On Win11 24H2+, avoid waking DWM 240x/sec when recording at low FPS (e.g. 15-30 FPS).
-        const int64_t min_interval_100ns = (target_fps > 0 && target_fps <= 30u)
-            ? (10'000'000ll / static_cast<int64_t>(target_fps * 2u))
-            : 0ll;
+        // On Win11 24H2+, throttle redundant DWM frame-pool copies on high-Hz monitors up to 120 FPS.
+        const int64_t min_interval_100ns = wgc_min_update_interval_100ns(target_fps);
 
         for (const WgcMonitorRect& m : all_monitors) {
             if (!m.hmon) continue;
@@ -705,7 +710,9 @@ public:
             st->copy_w = static_cast<UINT>(isect.right - isect.left);
             st->copy_h = static_cast<UINT>(isect.bottom - isect.top);
 
-            if (st->session.start(dev_.winrt_dev.get(), m.hmon, include_cursor, 2, min_interval_100ns)) {
+            if (st->session.start(dev_.winrt_dev.get(), m.hmon, include_cursor, 2, min_interval_100ns,
+                                  ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
+                                  report_dirty_regions)) {
                 streams_.push_back(std::move(st));
             }
         }
@@ -715,16 +722,29 @@ public:
             shutdown();
             return false;
         }
+        single_monitor_full_cover_ = (streams_.size() == 1u &&
+                                      streams_[0]->dst_x == 0u &&
+                                      streams_[0]->dst_y == 0u &&
+                                      streams_[0]->copy_w == src_w_ &&
+                                      streams_[0]->copy_h == src_h_);
+        direct_nv12_disabled_ = false;
         return true;
     }
 
     void shutdown() noexcept {
         for (const auto& st : streams_) st->session.stop();
         streams_.clear();
+        dirty_scratch_.clear();
+        single_monitor_full_cover_ = false;
+        direct_nv12_disabled_ = false;
         nv12_pool_.clear();
         nv12_cursor_ = 0;
         last_nv12_idx_.reset();
-        staging_nv12_tex_.reset();
+        reset_direct_nv12_processor();
+        for (auto& stg : staging_nv12_tex_) stg.reset();
+        pending_nv12_slot_.reset();
+        next_nv12_write_slot_ = 0u;
+        vp_direct_cpu_nv12_out_view_.reset();
         vp_cpu_nv12_out_view_.reset();
         cpu_nv12_tex_.reset();
         vp_nv12_.reset();
@@ -735,7 +755,10 @@ public:
         vp_bgra_in_view_.reset();
         vp_bgra_out_view_.reset();
         scaled_bgra_tex_.reset();
-        staging_tex_.reset();
+        for (auto& stg : staging_tex_) stg.reset();
+        staging_bgra_meta_ = {};
+        pending_bgra_slot_.reset();
+        next_bgra_write_slot_ = 0u;
         video_ctx_.reset();
         video_dev_.reset();
         src_tex_.reset();
@@ -749,6 +772,11 @@ public:
     [[nodiscard]] DWORD frame_bytes_nv12() const noexcept {
         return static_cast<DWORD>((static_cast<uint64_t>(out_w_) * out_h_ * 3ull) / 2ull);
     }
+    [[nodiscard]] bool has_any_frame() const noexcept {
+        return std::ranges::any_of(streams_, [](const auto& st) noexcept { return st && st->has_first_frame; });
+    }
+    [[nodiscard]] bool has_pending_cpu_nv12() const noexcept { return pending_nv12_slot_.has_value(); }
+    [[nodiscard]] bool has_pending_cpu_bgra() const noexcept { return pending_bgra_slot_.has_value(); }
 
     /// Waits briefly for each intersecting monitor to deliver its initial desktop frame so frame 0 is never black.
     void wait_initial_frames(const std::atomic<bool>& stop_requested, DWORD timeout_ms = 600u) {
@@ -791,6 +819,56 @@ public:
         return any_changed;
     }
 
+    /// Drains newly arrived monitor frames using Win11 24H2+ WGC dirty rects when available,
+    /// accumulating changed region-local bounds into `accum_src_dirty` (or setting `full_dirty = true`
+    /// when dirty rects are unavailable or a monitor resized). Skips GPU copies for frames whose dirty
+    /// rects lie entirely outside the capture region.
+    [[nodiscard]] bool update_from_monitors_with_dirty(std::optional<RectI>& accum_src_dirty,
+                                                       bool& full_dirty) noexcept {
+        bool any_changed = false;
+        for (const auto& st : streams_) {
+            bool mon_dirty_valid = false;
+            bool stream_changed = false;
+            (void)st->session.consume_latest_frame_with_dirty(
+                [&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
+                    if (mon_dirty_valid) {
+                        const int s_left = static_cast<int>(st->src_x);
+                        const int s_top = static_cast<int>(st->src_y);
+                        const int s_right = s_left + static_cast<int>(st->copy_w);
+                        const int s_bottom = s_top + static_cast<int>(st->copy_h);
+                        const int d_left = static_cast<int>(st->dst_x);
+                        const int d_top = static_cast<int>(st->dst_y);
+                        for (const RECT& r : dirty_scratch_) {
+                            const int cl = std::max<int>(r.left, s_left);
+                            const int ct = std::max<int>(r.top, s_top);
+                            const int cr = std::min<int>(r.right, s_right);
+                            const int cb = std::min<int>(r.bottom, s_bottom);
+                            if (cr > cl && cb > ct) {
+                                union_rect_i(accum_src_dirty, RectI{
+                                    .left = (cl - s_left) + d_left,
+                                    .top = (ct - s_top) + d_top,
+                                    .right = (cr - s_left) + d_left,
+                                    .bottom = (cb - s_top) + d_top,
+                                });
+                                stream_changed = true;
+                            }
+                        }
+                        if (!stream_changed) return;
+                    } else {
+                        full_dirty = true;
+                        stream_changed = true;
+                    }
+
+                    wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
+                                                 st->dst_x, st->dst_y, tex, content_sz,
+                                                 st->src_x, st->src_y, st->copy_w, st->copy_h);
+                },
+                dirty_scratch_, mon_dirty_valid);
+            if (stream_changed) any_changed = true;
+        }
+        return any_changed;
+    }
+
     /// Initializes the single-pass GPU BGRA -> NV12 + scaling VideoProcessor pipeline for zero-copy HW MF encoding.
     bool init_nv12_pipeline() {
         if (!nv12_pool_.empty() && vp_nv12_) return true;
@@ -800,7 +878,7 @@ public:
         nv12_pool_.clear();
         nv12_cursor_ = 0;
         last_nv12_idx_.reset();
-        nv12_pool_.reserve(8);
+        nv12_pool_.reserve(24);
         for (int i = 0; i < 6; ++i) {
             if (!add_nv12_pool_slot()) break;
         }
@@ -817,39 +895,50 @@ public:
         nv12_pool_.clear();
         nv12_cursor_ = 0;
         last_nv12_idx_.reset();
-        if (!staging_nv12_tex_) {
+        if (!staging_nv12_tex_[0]) {
+            reset_direct_nv12_processor();
             vp_nv12_.reset();
             vp_nv12_enum_.reset();
             vp_nv12_in_view_.reset();
         }
     }
 
-    /// Runs GPU BGRA -> NV12 (plus scaling if `scale_pct < 100`) and returns a free pooled `ID3D11Texture2D`.
+    /// Re-snapshots `idle_refs` for pooled NV12 slot `slot_idx` right after the caller caches a persistent
+    /// external reference (e.g. a pooled `IMFMediaBuffer` via `MFCreateDXGISurfaceBuffer`) while idle.
+    void recalibrate_nv12_slot_idle_refs(size_t slot_idx) noexcept {
+        if (slot_idx < nv12_pool_.size() && nv12_pool_[slot_idx].tex) {
+            nv12_pool_[slot_idx].idle_refs = current_ref_count(nv12_pool_[slot_idx].tex.get());
+        }
+    }
+
+    /// Runs GPU BGRA -> NV12 (plus scaling if `scale_pct < 100`) and returns a free pooled `Nv12FrameRef`.
     /// When `changed == false` and a previous NV12 frame exists, reuses the last pooled NV12 texture directly
     /// with zero GPU work once released by the encoder, or falls back to a VRAM `CopyResource` (skipping VideoProcessorBlt).
-    /// Returns `nullptr` if all pooled textures are currently held by the hardware encoder (never overwrites in-use frames).
-    [[nodiscard]] wil::com_ptr<ID3D11Texture2D> render_nv12_frame(bool changed = true) {
-        if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_ || nv12_pool_.empty()) return nullptr;
+    /// `ext_free(slot_idx)` lets the caller also enforce idle refcounts on pooled MF samples/buffers bound to each slot.
+    template <typename ExternalFreeFn>
+    [[nodiscard]] std::optional<Nv12FrameRef> render_nv12_frame(bool changed, ExternalFreeFn&& ext_free) {
+        if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_ || nv12_pool_.empty()) return std::nullopt;
 
         if (!changed && last_nv12_idx_.has_value() && *last_nv12_idx_ < nv12_pool_.size()) {
-            const Nv12Slot& prev = nv12_pool_[*last_nv12_idx_];
-            if (prev.tex && current_ref_count(prev.tex.get()) <= prev.idle_refs) {
-                return prev.tex;
+            const size_t prev_idx = *last_nv12_idx_;
+            const Nv12Slot& prev = nv12_pool_[prev_idx];
+            if (prev.tex && current_ref_count(prev.tex.get()) <= prev.idle_refs && ext_free(prev_idx)) {
+                return Nv12FrameRef{.tex = prev.tex.get(), .slot_idx = prev_idx};
             }
             if (prev.tex && dev_.ctx) {
                 const wil::com_ptr<ID3D11Texture2D> prev_tex = prev.tex;
-                const auto dst_idx = acquire_free_nv12_slot();
-                if (!dst_idx) return nullptr;
+                const auto dst_idx = acquire_free_nv12_slot(ext_free);
+                if (!dst_idx) return std::nullopt;
                 const Nv12Slot& dst = nv12_pool_[*dst_idx];
                 dev_.ctx->CopyResource(dst.tex.get(), prev_tex.get());
                 dev_.ctx->Flush();
                 last_nv12_idx_ = *dst_idx;
-                return dst.tex;
+                return Nv12FrameRef{.tex = dst.tex.get(), .slot_idx = *dst_idx};
             }
         }
 
-        const auto slot_idx = acquire_free_nv12_slot();
-        if (!slot_idx) return nullptr;
+        const auto slot_idx = acquire_free_nv12_slot(ext_free);
+        if (!slot_idx) return std::nullopt;
         const Nv12Slot& slot = nv12_pool_[*slot_idx];
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -857,18 +946,57 @@ public:
         stream.pInputSurface = vp_nv12_in_view_.get();
 
         if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), slot.out_view.get(), 0, 1, &stream))) {
-            return nullptr;
+            return std::nullopt;
         }
         // Kick off GPU work immediately so the async MF encoder thread sees the completed NV12 surface without delay.
         if (dev_.ctx) dev_.ctx->Flush();
         last_nv12_idx_ = *slot_idx;
-        return slot.tex;
+        return Nv12FrameRef{.tex = slot.tex.get(), .slot_idx = *slot_idx};
     }
 
-    /// Initializes the single-target GPU BGRA -> NV12 + NV12 staging readback pipeline for SW / WMV MF encoding.
+    /// Fused drain + NV12 render for `DxgiNv12` mode. On single-monitor full-coverage recordings when
+    /// `allow_direct` is true, runs `VideoProcessorBlt` directly from WGC's frame-pool texture into the
+    /// pooled NV12 surface, eliminating the full-frame VRAM copy through `src_tex_`.
+    template <typename ExternalFreeFn>
+    [[nodiscard]] std::optional<Nv12FrameRef> update_and_render_nv12_frame(
+        bool& surface_dirty, bool allow_direct, ExternalFreeFn&& ext_free) {
+        if (allow_direct && !direct_nv12_disabled_ && single_monitor_full_cover_ &&
+            streams_.size() == 1u && vp_nv12_ && video_ctx_ && !nv12_pool_.empty()) {
+            std::optional<Nv12FrameRef> direct_res;
+            MonitorStream& st = *streams_[0];
+            (void)st.session.consume_latest_frame([&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
+                if (const auto slot_idx = acquire_free_nv12_slot(ext_free)) {
+                    Nv12Slot& slot = nv12_pool_[*slot_idx];
+                    if (direct_nv12_blt_to_slot(tex, content_sz, st, slot)) {
+                        if (dev_.ctx) dev_.ctx->Flush();
+                        last_nv12_idx_ = *slot_idx;
+                        direct_res = Nv12FrameRef{.tex = slot.tex.get(), .slot_idx = *slot_idx};
+                        surface_dirty = false;
+                        return;
+                    }
+                }
+                // Fallback: preserve the newly arrived WGC frame in `src_tex_` for standard rendering.
+                wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
+                                             st.dst_x, st.dst_y, tex, content_sz,
+                                             st.src_x, st.src_y, st.copy_w, st.copy_h);
+                surface_dirty = true;
+            });
+            if (direct_res) return direct_res;
+        } else if (update_from_monitors()) {
+            surface_dirty = true;
+        }
+
+        const auto rendered = render_nv12_frame(surface_dirty, ext_free);
+        if (rendered) surface_dirty = false;
+        return rendered;
+    }
+
+    /// Initializes the double-buffered GPU BGRA -> NV12 + NV12 staging readback pipeline for SW / WMV MF encoding.
     /// Cuts PCIe readback bandwidth, memcpy volume, and buffer pool RAM by 62.5% compared to 32bpp RGB32.
     bool init_cpu_nv12_pipeline() {
-        if (staging_nv12_tex_ && cpu_nv12_tex_ && vp_cpu_nv12_out_view_ && vp_nv12_) return true;
+        if (staging_nv12_tex_[0] && staging_nv12_tex_[1] && cpu_nv12_tex_ && vp_cpu_nv12_out_view_ && vp_nv12_) {
+            return true;
+        }
         if (out_w_ == 0u || out_h_ == 0u || (out_w_ & 1u) != 0u || (out_h_ & 1u) != 0u) return false;
         if (!ensure_nv12_processor()) return false;
 
@@ -903,66 +1031,83 @@ public:
         sd.SampleDesc.Count = 1;
         sd.Usage = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev_.d3d->CreateTexture2D(&sd, nullptr, &staging_nv12_tex_)) || !staging_nv12_tex_) {
-            release_cpu_nv12_pipeline();
-            return false;
+        for (auto& stg : staging_nv12_tex_) {
+            if (FAILED(dev_.d3d->CreateTexture2D(&sd, nullptr, &stg)) || !stg) {
+                release_cpu_nv12_pipeline();
+                return false;
+            }
         }
+        pending_nv12_slot_.reset();
+        next_nv12_write_slot_ = 0u;
         return true;
     }
 
     void release_cpu_nv12_pipeline() noexcept {
-        staging_nv12_tex_.reset();
+        for (auto& stg : staging_nv12_tex_) stg.reset();
+        pending_nv12_slot_.reset();
+        next_nv12_write_slot_ = 0u;
+        vp_direct_cpu_nv12_out_view_.reset();
         vp_cpu_nv12_out_view_.reset();
         cpu_nv12_tex_.reset();
         if (nv12_pool_.empty()) {
+            reset_direct_nv12_processor();
             vp_nv12_.reset();
             vp_nv12_enum_.reset();
             vp_nv12_in_view_.reset();
         }
     }
 
-    /// Runs GPU BGRA -> NV12 (plus scaling if `scaled_`) and copies tightly packed NV12
-    /// (Y plane followed immediately by interleaved UV plane, row stride `out_w_`) into `dst`.
-    bool readback_cpu_nv12_into(uint8_t* dst, size_t dst_size) noexcept {
-        const size_t needed = frame_bytes_nv12();
-        if (!vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_ || !vp_cpu_nv12_out_view_ ||
-            !cpu_nv12_tex_ || !staging_nv12_tex_ || !dst || needed == 0u || dst_size < needed) {
-            return false;
-        }
-
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable = TRUE;
-        stream.pInputSurface = vp_nv12_in_view_.get();
-        if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), vp_cpu_nv12_out_view_.get(), 0, 1, &stream))) {
-            return false;
-        }
-
-        dev_.ctx->CopyResource(staging_nv12_tex_.get(), cpu_nv12_tex_.get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(dev_.ctx->Map(staging_nv12_tex_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
-            return false;
-        }
-        const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(staging_nv12_tex_.get(), 0); });
-
-        const auto row_bytes = static_cast<size_t>(out_w_);
-        if (mapped.RowPitch < row_bytes) return false;
-        const size_t total_rows = static_cast<size_t>(out_h_) + (static_cast<size_t>(out_h_) / 2u);
-        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
-        if (mapped.RowPitch == row_bytes) {
-            std::memcpy(dst, src_base, total_rows * row_bytes);
-        } else {
-            for (size_t y = 0; y < total_rows; ++y) {
-                std::memcpy(dst + (y * row_bytes),
-                            src_base + (y * mapped.RowPitch),
-                            row_bytes);
-            }
-        }
+    /// Asynchronously submits GPU BGRA -> NV12 conversion + copy into a free staging slot and flushes,
+    /// without blocking on `Map()`. Call `readback_cpu_nv12_pipelined()` on the next frame to read it out.
+    bool prime_cpu_nv12() noexcept {
+        if (pending_nv12_slot_.has_value()) return true;
+        const uint8_t write_slot = next_nv12_write_slot_;
+        if (!submit_cpu_nv12_from_src(write_slot)) return false;
+        pending_nv12_slot_ = write_slot;
+        next_nv12_write_slot_ = static_cast<uint8_t>(write_slot ^ 1u);
         return true;
     }
 
-    /// Ensures CPU BGRA staging pipeline is ready (uses GPU VideoProcessor scaling when `scaled_`, with CPU fallback).
+    /// Drains monitors and asynchronously primes a staging NV12 slot (bypassing `src_tex_` on single-monitor).
+    bool update_and_prime_cpu_nv12(bool& surface_dirty, bool allow_direct) noexcept {
+        if (pending_nv12_slot_.has_value()) return true;
+        const uint8_t write_slot = next_nv12_write_slot_;
+        if (!update_and_submit_cpu_nv12(write_slot, surface_dirty, allow_direct)) return false;
+        pending_nv12_slot_ = write_slot;
+        next_nv12_write_slot_ = static_cast<uint8_t>(write_slot ^ 1u);
+        return true;
+    }
+
+    /// Ping-pong double-buffered NV12 readback: if `submit_new` is true (or a fresh WGC frame arrives),
+    /// submits the new frame's GPU conversion + DMA into the alternate staging slot BEFORE mapping the
+    /// already-pending staging slot, overlapping frame N's GPU/DMA work with frame N-1's CPU copy/encode.
+    bool update_and_readback_cpu_nv12_pipelined(bool& surface_dirty, bool allow_direct,
+                                                uint8_t* dst, size_t dst_size) noexcept {
+        if (!pending_nv12_slot_.has_value()) return false;
+        const uint8_t read_slot = *pending_nv12_slot_;
+        const auto write_slot = static_cast<uint8_t>(read_slot ^ 1u);
+
+        if (update_and_submit_cpu_nv12(write_slot, surface_dirty, allow_direct)) {
+            pending_nv12_slot_ = write_slot;
+        } else {
+            pending_nv12_slot_.reset();
+        }
+        next_nv12_write_slot_ = read_slot;
+        return map_cpu_nv12_slot_into(read_slot, dst, dst_size);
+    }
+
+    /// Synchronous single-frame fallback: runs GPU BGRA -> NV12 and copies tightly packed NV12 into `dst`.
+    bool readback_cpu_nv12_into(uint8_t* dst, size_t dst_size) noexcept {
+        const uint8_t slot = next_nv12_write_slot_;
+        if (!submit_cpu_nv12_from_src(slot)) return false;
+        pending_nv12_slot_.reset();
+        next_nv12_write_slot_ = static_cast<uint8_t>(slot ^ 1u);
+        return map_cpu_nv12_slot_into(slot, dst, dst_size);
+    }
+
+    /// Ensures double-buffered CPU BGRA staging pipeline is ready (uses GPU VideoProcessor scaling when `scaled_`, with CPU fallback).
     bool init_cpu_pipeline(std::string& err) {
-        if (staging_tex_) return true;
+        if (staging_tex_[0] && staging_tex_[1]) return true;
 
         if (scaled_ && !vp_bgra_) {
             if (ensure_video_interfaces() &&
@@ -1003,11 +1148,17 @@ public:
         sd.SampleDesc.Count = 1;
         sd.Usage = D3D11_USAGE_STAGING;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(dev_.d3d->CreateTexture2D(&sd, nullptr, &staging_tex_)) || !staging_tex_) {
-            err = "Failed to create D3D11 staging texture";
-            return false;
+        for (auto& stg : staging_tex_) {
+            if (FAILED(dev_.d3d->CreateTexture2D(&sd, nullptr, &stg)) || !stg) {
+                for (auto& s : staging_tex_) s.reset();
+                err = "Failed to create D3D11 staging texture";
+                return false;
+            }
         }
         staging_uses_cpu_scale_ = scaled_ && !gpu_scaled;
+        staging_bgra_meta_ = {};
+        pending_bgra_slot_.reset();
+        next_bgra_write_slot_ = 0u;
         return true;
     }
 
@@ -1047,47 +1198,78 @@ public:
         return make_thumbnail_from_bgra(src, w, h, src_pitch, w, h, max_side);
     }
 
-    /// Reads the current composed GPU frame directly into `dst` (32bpp top-down BGRA, `out_w × out_h`,
-    /// row pitch `dst_stride >= out_w * 4`), avoiding intermediate full-frame scratch buffers.
-    bool readback_cpu_bgra_into(uint8_t* dst, uint32_t dst_stride) noexcept {
-        const size_t row_bytes = static_cast<size_t>(out_w_) * 4u;
-        if (!staging_tex_ || !dst || out_w_ == 0u || out_h_ == 0u || dst_stride < row_bytes) return false;
-
-        ID3D11Texture2D* read_src = src_tex_.get();
-        if (scaled_ && !staging_uses_cpu_scale_) {
-            if (!vp_bgra_ || !video_ctx_ || !vp_bgra_in_view_ || !vp_bgra_out_view_ || !scaled_bgra_tex_) {
-                return false;
-            }
-            D3D11_VIDEO_PROCESSOR_STREAM stream{};
-            stream.Enable = TRUE;
-            stream.pInputSurface = vp_bgra_in_view_.get();
-            if (FAILED(video_ctx_->VideoProcessorBlt(vp_bgra_.get(), vp_bgra_out_view_.get(), 0, 1, &stream))) {
-                return false;
-            }
-            read_src = scaled_bgra_tex_.get();
-        }
-
-        dev_.ctx->CopyResource(staging_tex_.get(), read_src);
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(dev_.ctx->Map(staging_tex_.get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
-            return false;
-        }
-        const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(staging_tex_.get(), 0); });
-
-        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
-        if (staging_uses_cpu_scale_) {
-            wgc_detail::cpu_scale_bgra_bilinear(src_base, src_w_, src_h_, mapped.RowPitch,
-                                                dst, out_w_, out_h_, dst_stride);
-        } else if (mapped.RowPitch == row_bytes && dst_stride == row_bytes) {
-            std::memcpy(dst, src_base, frame_bytes());
-        } else {
-            for (UINT y = 0; y < out_h_; ++y) {
-                std::memcpy(dst + (static_cast<size_t>(y) * dst_stride),
-                            src_base + (static_cast<size_t>(y) * mapped.RowPitch),
-                            row_bytes);
-            }
-        }
+    /// Asynchronously submits the current composed GPU frame into a free BGRA staging slot and flushes.
+    bool prime_cpu_bgra(bool full_dirty = true, std::optional<RectI> dirty_rect = std::nullopt) noexcept {
+        if (pending_bgra_slot_.has_value()) return true;
+        const uint8_t write_slot = next_bgra_write_slot_;
+        if (!submit_cpu_bgra_from_src(write_slot)) return false;
+        staging_bgra_meta_[write_slot] = PendingBgraMeta{.full_dirty = full_dirty, .dirty_rect = dirty_rect};
+        pending_bgra_slot_ = write_slot;
+        next_bgra_write_slot_ = static_cast<uint8_t>(write_slot ^ 1u);
         return true;
+    }
+
+    /// Ping-pong double-buffered BGRA readback: submits `submit_new` into the alternate staging slot BEFORE
+    /// mapping the already-pending staging slot, overlapping frame N's GPU/DMA with frame N-1's CPU copy/encode.
+    bool readback_cpu_bgra_pipelined(bool submit_new,
+                                     bool next_full_dirty,
+                                     std::optional<RectI> next_dirty_rect,
+                                     uint8_t* dst, uint32_t dst_stride,
+                                     bool* out_read_full_dirty = nullptr,
+                                     std::optional<RectI>* out_read_dirty_rect = nullptr) noexcept {
+        if (!pending_bgra_slot_.has_value()) return false;
+        const uint8_t read_slot = *pending_bgra_slot_;
+        const PendingBgraMeta read_meta = staging_bgra_meta_[read_slot];
+        const auto write_slot = static_cast<uint8_t>(read_slot ^ 1u);
+
+        if (submit_new && submit_cpu_bgra_from_src(write_slot)) {
+            staging_bgra_meta_[write_slot] = PendingBgraMeta{.full_dirty = next_full_dirty, .dirty_rect = next_dirty_rect};
+            pending_bgra_slot_ = write_slot;
+        } else {
+            pending_bgra_slot_.reset();
+        }
+        next_bgra_write_slot_ = read_slot;
+        if (!map_cpu_bgra_slot_into(read_slot, dst, dst_stride)) return false;
+        if (out_read_full_dirty) *out_read_full_dirty = read_meta.full_dirty;
+        if (out_read_dirty_rect) *out_read_dirty_rect = read_meta.dirty_rect;
+        return true;
+    }
+
+    /// Drains monitors and asynchronously primes a BGRA staging slot (bypassing `src_tex_` on unscaled single-monitor).
+    bool update_and_prime_cpu_bgra(bool& surface_dirty, bool allow_direct) noexcept {
+        if (pending_bgra_slot_.has_value()) return true;
+        const uint8_t write_slot = next_bgra_write_slot_;
+        if (!update_and_submit_cpu_bgra(write_slot, surface_dirty, allow_direct)) return false;
+        staging_bgra_meta_[write_slot] = PendingBgraMeta{.full_dirty = true, .dirty_rect = std::nullopt};
+        pending_bgra_slot_ = write_slot;
+        next_bgra_write_slot_ = static_cast<uint8_t>(write_slot ^ 1u);
+        return true;
+    }
+
+    /// Ping-pong double-buffered BGRA readback with fused monitor drain (for `CpuRgb32` mode).
+    bool update_and_readback_cpu_bgra_pipelined(bool& surface_dirty, bool allow_direct,
+                                                uint8_t* dst, uint32_t dst_stride) noexcept {
+        if (!pending_bgra_slot_.has_value()) return false;
+        const uint8_t read_slot = *pending_bgra_slot_;
+        const auto write_slot = static_cast<uint8_t>(read_slot ^ 1u);
+
+        if (update_and_submit_cpu_bgra(write_slot, surface_dirty, allow_direct)) {
+            staging_bgra_meta_[write_slot] = PendingBgraMeta{.full_dirty = true, .dirty_rect = std::nullopt};
+            pending_bgra_slot_ = write_slot;
+        } else {
+            pending_bgra_slot_.reset();
+        }
+        next_bgra_write_slot_ = read_slot;
+        return map_cpu_bgra_slot_into(read_slot, dst, dst_stride);
+    }
+
+    /// Synchronous single-frame fallback: reads the current composed GPU frame directly into `dst`.
+    bool readback_cpu_bgra_into(uint8_t* dst, uint32_t dst_stride) noexcept {
+        const uint8_t slot = next_bgra_write_slot_;
+        if (!submit_cpu_bgra_from_src(slot)) return false;
+        pending_bgra_slot_.reset();
+        next_bgra_write_slot_ = static_cast<uint8_t>(slot ^ 1u);
+        return map_cpu_bgra_slot_into(slot, dst, dst_stride);
     }
 
     /// Captures a one-shot downsampled `ui::Raster` thumbnail (`max(w, h) <= max_side`, opaque BGRA)
@@ -1189,7 +1371,13 @@ private:
     struct Nv12Slot {
         wil::com_ptr<ID3D11Texture2D> tex;
         wil::com_ptr<ID3D11VideoProcessorOutputView> out_view;
+        wil::com_ptr<ID3D11VideoProcessorOutputView> direct_out_view;
         ULONG idle_refs = 2;
+    };
+
+    struct PendingBgraMeta {
+        bool full_dirty = true;
+        std::optional<RectI> dirty_rect;
     };
 
     static ULONG current_ref_count(IUnknown* p) noexcept {
@@ -1218,6 +1406,377 @@ private:
         if (vp_nv12_ && vp_nv12_enum_ && vp_nv12_in_view_) return true;
         if (!ensure_video_interfaces()) return false;
         return create_video_processor(DXGI_FORMAT_NV12, vp_nv12_enum_, vp_nv12_, vp_nv12_in_view_, true);
+    }
+
+    void reset_direct_nv12_processor() noexcept {
+        for (Nv12Slot& s : nv12_pool_) {
+            if (s.direct_out_view && s.tex) {
+                const ULONG before = current_ref_count(s.tex.get());
+                s.direct_out_view.reset();
+                const ULONG after = current_ref_count(s.tex.get());
+                if (before > after && s.idle_refs >= (before - after)) {
+                    s.idle_refs -= (before - after);
+                }
+            } else {
+                s.direct_out_view.reset();
+            }
+        }
+        vp_direct_cpu_nv12_out_view_.reset();
+        direct_vp_nv12_.reset();
+        direct_vp_nv12_enum_.reset();
+        direct_vp_in_w_ = 0;
+        direct_vp_in_h_ = 0;
+    }
+
+    bool ensure_direct_nv12_processor(UINT in_w, UINT in_h, const MonitorStream& st) noexcept {
+        if (direct_vp_nv12_ && direct_vp_nv12_enum_ &&
+            direct_vp_in_w_ == in_w && direct_vp_in_h_ == in_h) {
+            return true;
+        }
+        reset_direct_nv12_processor();
+        if (!ensure_video_interfaces()) return false;
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+        desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        desc.InputWidth = in_w;
+        desc.InputHeight = in_h;
+        desc.OutputWidth = out_w_;
+        desc.OutputHeight = out_h_;
+        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+        if (FAILED(video_dev_->CreateVideoProcessorEnumerator(&desc, &direct_vp_nv12_enum_)) || !direct_vp_nv12_enum_) {
+            return false;
+        }
+        UINT in_sup = 0;
+        UINT out_sup = 0;
+        if (FAILED(direct_vp_nv12_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &in_sup)) ||
+            (in_sup & static_cast<UINT>(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) == 0u ||
+            FAILED(direct_vp_nv12_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &out_sup)) ||
+            (out_sup & static_cast<UINT>(D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) == 0u) {
+            direct_vp_nv12_enum_.reset();
+            return false;
+        }
+        if (FAILED(video_dev_->CreateVideoProcessor(direct_vp_nv12_enum_.get(), 0, &direct_vp_nv12_)) || !direct_vp_nv12_) {
+            direct_vp_nv12_enum_.reset();
+            return false;
+        }
+
+        video_ctx_->VideoProcessorSetStreamAutoProcessingMode(direct_vp_nv12_.get(), 0, FALSE);
+        const RECT src_rect{
+            .left = static_cast<LONG>(st.src_x),
+            .top = static_cast<LONG>(st.src_y),
+            .right = static_cast<LONG>(st.src_x + st.copy_w),
+            .bottom = static_cast<LONG>(st.src_y + st.copy_h),
+        };
+        const RECT dst_rect{
+            .left = 0,
+            .top = 0,
+            .right = static_cast<LONG>(out_w_),
+            .bottom = static_cast<LONG>(out_h_),
+        };
+        video_ctx_->VideoProcessorSetStreamSourceRect(direct_vp_nv12_.get(), 0, TRUE, &src_rect);
+        video_ctx_->VideoProcessorSetStreamDestRect(direct_vp_nv12_.get(), 0, TRUE, &dst_rect);
+        video_ctx_->VideoProcessorSetOutputTargetRect(direct_vp_nv12_.get(), TRUE, &dst_rect);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
+        in_cs.Usage = 0;
+        in_cs.RGB_Range = 0;
+        in_cs.YCbCr_Matrix = 1;
+        in_cs.YCbCr_xvYCC = 0;
+        in_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        video_ctx_->VideoProcessorSetStreamColorSpace(direct_vp_nv12_.get(), 0, &in_cs);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
+        out_cs.Usage = 0;
+        out_cs.RGB_Range = 0;
+        out_cs.YCbCr_Matrix = 1;
+        out_cs.YCbCr_xvYCC = 0;
+        out_cs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        video_ctx_->VideoProcessorSetOutputColorSpace(direct_vp_nv12_.get(), &out_cs);
+
+        direct_vp_in_w_ = in_w;
+        direct_vp_in_h_ = in_h;
+        return true;
+    }
+
+    bool direct_nv12_blt_to_slot(ID3D11Texture2D* wgc_tex, ABI::Windows::Graphics::SizeInt32 content_sz,
+                                 const MonitorStream& st, Nv12Slot& slot) noexcept {
+        if (!wgc_tex || !video_dev_ || !video_ctx_ || !slot.tex || !slot.out_view) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        wgc_tex->GetDesc(&td);
+        const UINT avail_w = (content_sz.Width > 0) ? std::min<UINT>(td.Width, static_cast<UINT>(content_sz.Width)) : td.Width;
+        const UINT avail_h = (content_sz.Height > 0) ? std::min<UINT>(td.Height, static_cast<UINT>(content_sz.Height)) : td.Height;
+        if (st.src_x + st.copy_w > avail_w || st.src_y + st.copy_h > avail_h) return false;
+
+        const bool exact_full_match = (td.Width == src_w_ && td.Height == src_h_ && st.src_x == 0u && st.src_y == 0u);
+        ID3D11VideoProcessorEnumerator* use_enum = vp_nv12_enum_.get();
+        ID3D11VideoProcessor* use_vp = vp_nv12_.get();
+        ID3D11VideoProcessorOutputView* use_out = slot.out_view.get();
+
+        if (!exact_full_match) {
+            if (!ensure_direct_nv12_processor(td.Width, td.Height, st)) {
+                direct_nv12_disabled_ = true;
+                return false;
+            }
+            if (!slot.direct_out_view) {
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+                ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                const ULONG before = current_ref_count(slot.tex.get());
+                if (FAILED(video_dev_->CreateVideoProcessorOutputView(
+                        slot.tex.get(), direct_vp_nv12_enum_.get(), &ovd, &slot.direct_out_view)) ||
+                    !slot.direct_out_view) {
+                    direct_nv12_disabled_ = true;
+                    return false;
+                }
+                const ULONG after = current_ref_count(slot.tex.get());
+                if (after > before) slot.idle_refs += (after - before);
+            }
+            use_enum = direct_vp_nv12_enum_.get();
+            use_vp = direct_vp_nv12_.get();
+            use_out = slot.direct_out_view.get();
+        }
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+        ivd.FourCC = 0;
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        ivd.Texture2D.ArraySlice = 0;
+        wil::com_ptr<ID3D11VideoProcessorInputView> in_view;
+        if (FAILED(video_dev_->CreateVideoProcessorInputView(wgc_tex, use_enum, &ivd, &in_view)) || !in_view) {
+            direct_nv12_disabled_ = true;
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = in_view.get();
+        if (FAILED(video_ctx_->VideoProcessorBlt(use_vp, use_out, 0, 1, &stream))) {
+            direct_nv12_disabled_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool direct_nv12_blt_to_cpu_target(ID3D11Texture2D* wgc_tex, ABI::Windows::Graphics::SizeInt32 content_sz,
+                                       const MonitorStream& st) noexcept {
+        if (!wgc_tex || !video_dev_ || !video_ctx_ || !cpu_nv12_tex_ || !vp_cpu_nv12_out_view_) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        wgc_tex->GetDesc(&td);
+        const UINT avail_w = (content_sz.Width > 0) ? std::min<UINT>(td.Width, static_cast<UINT>(content_sz.Width)) : td.Width;
+        const UINT avail_h = (content_sz.Height > 0) ? std::min<UINT>(td.Height, static_cast<UINT>(content_sz.Height)) : td.Height;
+        if (st.src_x + st.copy_w > avail_w || st.src_y + st.copy_h > avail_h) return false;
+
+        const bool exact_full_match = (td.Width == src_w_ && td.Height == src_h_ && st.src_x == 0u && st.src_y == 0u);
+        ID3D11VideoProcessorEnumerator* use_enum = vp_nv12_enum_.get();
+        ID3D11VideoProcessor* use_vp = vp_nv12_.get();
+        ID3D11VideoProcessorOutputView* use_out = vp_cpu_nv12_out_view_.get();
+
+        if (!exact_full_match) {
+            if (!ensure_direct_nv12_processor(td.Width, td.Height, st)) {
+                direct_nv12_disabled_ = true;
+                return false;
+            }
+            if (!vp_direct_cpu_nv12_out_view_) {
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+                ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                if (FAILED(video_dev_->CreateVideoProcessorOutputView(
+                        cpu_nv12_tex_.get(), direct_vp_nv12_enum_.get(), &ovd, &vp_direct_cpu_nv12_out_view_)) ||
+                    !vp_direct_cpu_nv12_out_view_) {
+                    direct_nv12_disabled_ = true;
+                    return false;
+                }
+            }
+            use_enum = direct_vp_nv12_enum_.get();
+            use_vp = direct_vp_nv12_.get();
+            use_out = vp_direct_cpu_nv12_out_view_.get();
+        }
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+        ivd.FourCC = 0;
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.MipSlice = 0;
+        ivd.Texture2D.ArraySlice = 0;
+        wil::com_ptr<ID3D11VideoProcessorInputView> in_view;
+        if (FAILED(video_dev_->CreateVideoProcessorInputView(wgc_tex, use_enum, &ivd, &in_view)) || !in_view) {
+            direct_nv12_disabled_ = true;
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = in_view.get();
+        if (FAILED(video_ctx_->VideoProcessorBlt(use_vp, use_out, 0, 1, &stream))) {
+            direct_nv12_disabled_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    bool submit_cpu_nv12_from_src(uint8_t slot_idx) noexcept {
+        if (slot_idx >= staging_nv12_tex_.size() || !vp_nv12_ || !video_ctx_ || !vp_nv12_in_view_ ||
+            !vp_cpu_nv12_out_view_ || !cpu_nv12_tex_ || !staging_nv12_tex_[slot_idx]) {
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = vp_nv12_in_view_.get();
+        if (FAILED(video_ctx_->VideoProcessorBlt(vp_nv12_.get(), vp_cpu_nv12_out_view_.get(), 0, 1, &stream))) {
+            return false;
+        }
+        dev_.ctx->CopyResource(staging_nv12_tex_[slot_idx].get(), cpu_nv12_tex_.get());
+        dev_.ctx->Flush();
+        return true;
+    }
+
+    bool update_and_submit_cpu_nv12(uint8_t slot_idx, bool& surface_dirty, bool allow_direct) noexcept {
+        if (slot_idx >= staging_nv12_tex_.size() || !staging_nv12_tex_[slot_idx]) return false;
+
+        if (allow_direct && !direct_nv12_disabled_ && single_monitor_full_cover_ &&
+            streams_.size() == 1u && cpu_nv12_tex_) {
+            bool direct_submitted = false;
+            MonitorStream& st = *streams_[0];
+            (void)st.session.consume_latest_frame([&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
+                if (direct_nv12_blt_to_cpu_target(tex, content_sz, st)) {
+                    dev_.ctx->CopyResource(staging_nv12_tex_[slot_idx].get(), cpu_nv12_tex_.get());
+                    dev_.ctx->Flush();
+                    surface_dirty = false;
+                    direct_submitted = true;
+                    return;
+                }
+                wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
+                                             st.dst_x, st.dst_y, tex, content_sz,
+                                             st.src_x, st.src_y, st.copy_w, st.copy_h);
+                surface_dirty = true;
+            });
+            if (direct_submitted) return true;
+        } else if (update_from_monitors()) {
+            surface_dirty = true;
+        }
+
+        if (!surface_dirty) return false;
+        if (!submit_cpu_nv12_from_src(slot_idx)) return false;
+        surface_dirty = false;
+        return true;
+    }
+
+    bool map_cpu_nv12_slot_into(uint8_t slot_idx, uint8_t* dst, size_t dst_size) noexcept {
+        const size_t needed = frame_bytes_nv12();
+        if (slot_idx >= staging_nv12_tex_.size() || !staging_nv12_tex_[slot_idx] ||
+            !dst || needed == 0u || dst_size < needed) {
+            return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(dev_.ctx->Map(staging_nv12_tex_[slot_idx].get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(staging_nv12_tex_[slot_idx].get(), 0); });
+
+        const auto row_bytes = static_cast<size_t>(out_w_);
+        if (mapped.RowPitch < row_bytes) return false;
+        const size_t total_rows = static_cast<size_t>(out_h_) + (static_cast<size_t>(out_h_) / 2u);
+        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+        if (mapped.RowPitch == row_bytes) {
+            std::memcpy(dst, src_base, total_rows * row_bytes);
+        } else {
+            for (size_t y = 0; y < total_rows; ++y) {
+                std::memcpy(dst + (y * row_bytes),
+                            src_base + (y * mapped.RowPitch),
+                            row_bytes);
+            }
+        }
+        return true;
+    }
+
+    bool submit_cpu_bgra_from_src(uint8_t slot_idx) noexcept {
+        if (slot_idx >= staging_tex_.size() || !staging_tex_[slot_idx] || !src_tex_) return false;
+        ID3D11Texture2D* read_src = src_tex_.get();
+        if (scaled_ && !staging_uses_cpu_scale_) {
+            if (!vp_bgra_ || !video_ctx_ || !vp_bgra_in_view_ || !vp_bgra_out_view_ || !scaled_bgra_tex_) {
+                return false;
+            }
+            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+            stream.Enable = TRUE;
+            stream.pInputSurface = vp_bgra_in_view_.get();
+            if (FAILED(video_ctx_->VideoProcessorBlt(vp_bgra_.get(), vp_bgra_out_view_.get(), 0, 1, &stream))) {
+                return false;
+            }
+            read_src = scaled_bgra_tex_.get();
+        }
+        dev_.ctx->CopyResource(staging_tex_[slot_idx].get(), read_src);
+        dev_.ctx->Flush();
+        return true;
+    }
+
+    bool update_and_submit_cpu_bgra(uint8_t slot_idx, bool& surface_dirty, bool allow_direct) noexcept {
+        if (slot_idx >= staging_tex_.size() || !staging_tex_[slot_idx]) return false;
+
+        if (allow_direct && !scaled_ && single_monitor_full_cover_ && streams_.size() == 1u) {
+            bool direct_submitted = false;
+            MonitorStream& st = *streams_[0];
+            (void)st.session.consume_latest_frame([&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
+                D3D11_TEXTURE2D_DESC td{};
+                tex->GetDesc(&td);
+                const UINT avail_w = (content_sz.Width > 0) ? std::min<UINT>(td.Width, static_cast<UINT>(content_sz.Width)) : td.Width;
+                const UINT avail_h = (content_sz.Height > 0) ? std::min<UINT>(td.Height, static_cast<UINT>(content_sz.Height)) : td.Height;
+                if (st.src_x + st.copy_w <= avail_w && st.src_y + st.copy_h <= avail_h) {
+                    const D3D11_BOX box{
+                        .left = st.src_x,
+                        .top = st.src_y,
+                        .front = 0,
+                        .right = st.src_x + st.copy_w,
+                        .bottom = st.src_y + st.copy_h,
+                        .back = 1,
+                    };
+                    dev_.ctx->CopySubresourceRegion(staging_tex_[slot_idx].get(), 0, 0, 0, 0, tex, 0, &box);
+                    dev_.ctx->Flush();
+                    surface_dirty = false;
+                    direct_submitted = true;
+                    return;
+                }
+                wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
+                                             st.dst_x, st.dst_y, tex, content_sz,
+                                             st.src_x, st.src_y, st.copy_w, st.copy_h);
+                surface_dirty = true;
+            });
+            if (direct_submitted) return true;
+        } else if (update_from_monitors()) {
+            surface_dirty = true;
+        }
+
+        if (!surface_dirty) return false;
+        if (!submit_cpu_bgra_from_src(slot_idx)) return false;
+        surface_dirty = false;
+        return true;
+    }
+
+    bool map_cpu_bgra_slot_into(uint8_t slot_idx, uint8_t* dst, uint32_t dst_stride) noexcept {
+        const size_t row_bytes = static_cast<size_t>(out_w_) * 4u;
+        if (slot_idx >= staging_tex_.size() || !staging_tex_[slot_idx] ||
+            !dst || out_w_ == 0u || out_h_ == 0u || dst_stride < row_bytes) {
+            return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(dev_.ctx->Map(staging_tex_[slot_idx].get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+            return false;
+        }
+        const auto unmap_guard = wil::scope_exit([&] { dev_.ctx->Unmap(staging_tex_[slot_idx].get(), 0); });
+
+        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+        if (staging_uses_cpu_scale_) {
+            wgc_detail::cpu_scale_bgra_bilinear(src_base, src_w_, src_h_, mapped.RowPitch,
+                                                dst, out_w_, out_h_, dst_stride);
+        } else if (mapped.RowPitch == row_bytes && dst_stride == row_bytes) {
+            std::memcpy(dst, src_base, frame_bytes());
+        } else {
+            for (UINT y = 0; y < out_h_; ++y) {
+                std::memcpy(dst + (static_cast<size_t>(y) * dst_stride),
+                            src_base + (static_cast<size_t>(y) * mapped.RowPitch),
+                            row_bytes);
+            }
+        }
+        return true;
     }
 
     bool create_video_processor(DXGI_FORMAT out_fmt,
@@ -1303,7 +1862,7 @@ private:
         return true;
     }
 
-    bool add_nv12_pool_slot() {
+    bool add_nv12_pool_slot() noexcept {
         if (!vp_nv12_enum_ || !video_dev_) return false;
         D3D11_TEXTURE2D_DESC td{};
         td.Width = out_w_;
@@ -1324,16 +1883,21 @@ private:
             return false;
         }
         slot.idle_refs = current_ref_count(slot.tex.get());
-        nv12_pool_.push_back(std::move(slot));
+        try {
+            nv12_pool_.push_back(std::move(slot));
+        } catch (...) {
+            return false;
+        }
         return true;
     }
 
-    std::optional<size_t> acquire_free_nv12_slot() {
+    template <typename ExternalFreeFn>
+    std::optional<size_t> acquire_free_nv12_slot(ExternalFreeFn&& ext_free) {
         const size_t n = nv12_pool_.size();
         for (size_t attempt = 0; attempt < n; ++attempt) {
             const size_t idx = (nv12_cursor_ + attempt) % n;
             const Nv12Slot& s = nv12_pool_[idx];
-            if (current_ref_count(s.tex.get()) <= s.idle_refs) {
+            if (current_ref_count(s.tex.get()) <= s.idle_refs && ext_free(idx)) {
                 nv12_cursor_ = (idx + 1u) % n;
                 return idx;
             }
@@ -1352,10 +1916,13 @@ private:
     uint32_t out_h_ = 0;
     bool scaled_ = false;
     bool staging_uses_cpu_scale_ = false;
+    bool single_monitor_full_cover_ = false;
+    bool direct_nv12_disabled_ = false;
 
     wgc_detail::WgcDevice dev_;
     wil::com_ptr<ID3D11Texture2D> src_tex_;
     std::vector<std::unique_ptr<MonitorStream>> streams_;
+    std::vector<RECT> dirty_scratch_;
 
     wil::com_ptr<ID3D11VideoDevice> video_dev_;
     wil::com_ptr<ID3D11VideoContext> video_ctx_;
@@ -1363,13 +1930,20 @@ private:
     wil::com_ptr<ID3D11VideoProcessorEnumerator> vp_nv12_enum_;
     wil::com_ptr<ID3D11VideoProcessor> vp_nv12_;
     wil::com_ptr<ID3D11VideoProcessorInputView> vp_nv12_in_view_;
+    wil::com_ptr<ID3D11VideoProcessorEnumerator> direct_vp_nv12_enum_;
+    wil::com_ptr<ID3D11VideoProcessor> direct_vp_nv12_;
+    UINT direct_vp_in_w_ = 0;
+    UINT direct_vp_in_h_ = 0;
     std::vector<Nv12Slot> nv12_pool_;
     size_t nv12_cursor_ = 0;
     std::optional<size_t> last_nv12_idx_;
 
     wil::com_ptr<ID3D11Texture2D> cpu_nv12_tex_;
     wil::com_ptr<ID3D11VideoProcessorOutputView> vp_cpu_nv12_out_view_;
-    wil::com_ptr<ID3D11Texture2D> staging_nv12_tex_;
+    wil::com_ptr<ID3D11VideoProcessorOutputView> vp_direct_cpu_nv12_out_view_;
+    std::array<wil::com_ptr<ID3D11Texture2D>, 2> staging_nv12_tex_;
+    std::optional<uint8_t> pending_nv12_slot_;
+    uint8_t next_nv12_write_slot_ = 0u;
 
     wil::com_ptr<ID3D11VideoProcessorEnumerator> vp_bgra_enum_;
     wil::com_ptr<ID3D11VideoProcessor> vp_bgra_;
@@ -1377,7 +1951,10 @@ private:
     wil::com_ptr<ID3D11VideoProcessorOutputView> vp_bgra_out_view_;
     wil::com_ptr<ID3D11Texture2D> scaled_bgra_tex_;
 
-    wil::com_ptr<ID3D11Texture2D> staging_tex_;
+    std::array<wil::com_ptr<ID3D11Texture2D>, 2> staging_tex_;
+    std::array<PendingBgraMeta, 2> staging_bgra_meta_{};
+    std::optional<uint8_t> pending_bgra_slot_;
+    uint8_t next_bgra_write_slot_ = 0u;
 };
 
 } // namespace capusy

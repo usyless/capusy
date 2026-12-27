@@ -694,6 +694,44 @@ static void test_recording_logic() {
     CHECK(resolve_next_frame_slot(5, 100'000'000, 60) == 5u);  // <= 1 frame late keeps exact CFR slot
     CHECK(resolve_next_frame_slot(5, 130'000'000, 60) == 7u);  // > 1 frame stall catches up for A/V sync
 
+    // WGC MinUpdateInterval throttling up to 120 FPS (2x Nyquist headroom)
+    CHECK(wgc_min_update_interval_100ns(0) == 0);
+    CHECK(wgc_min_update_interval_100ns(30) == 10'000'000ll / 60ll);
+    CHECK(wgc_min_update_interval_100ns(60) == 10'000'000ll / 120ll);
+    CHECK(wgc_min_update_interval_100ns(120) == 10'000'000ll / 240ll);
+    CHECK(wgc_min_update_interval_100ns(144) == 0);
+    CHECK(wgc_min_update_interval_100ns(240) == 0);
+
+    // Dirty rect union, scaling projection, and GIF sub-rect crop selection
+    std::optional<RectI> dirty_acc;
+    union_rect_i(dirty_acc, RectI{.left = 50, .top = 50, .right = 50, .bottom = 100}); // empty ignored
+    CHECK(!dirty_acc.has_value());
+    union_rect_i(dirty_acc, RectI{.left = 20, .top = 30, .right = 80, .bottom = 90});
+    union_rect_i(dirty_acc, RectI{.left = 60, .top = 10, .right = 120, .bottom = 50});
+    CHECK(dirty_acc.has_value());
+    CHECK(dirty_acc->left == 20 && dirty_acc->top == 10 && dirty_acc->right == 120 && dirty_acc->bottom == 90);
+
+    const auto mapped_1to1 = map_dirty_rect_to_output(*dirty_acc, 1000, 500, 1000, 500);
+    CHECK(mapped_1to1.has_value());
+    CHECK(mapped_1to1->left == 20 && mapped_1to1->top == 10 && mapped_1to1->right == 120 && mapped_1to1->bottom == 90);
+
+    const auto mapped_half = map_dirty_rect_to_output(*dirty_acc, 1000, 500, 500, 250);
+    CHECK(mapped_half.has_value());
+    // 20..120 -> 10..60 padded by 2 -> 8..62; 10..90 -> 5..45 padded by 2 -> 3..47
+    CHECK(mapped_half->left == 8 && mapped_half->top == 3 && mapped_half->right == 62 && mapped_half->bottom == 47);
+
+    // First frame and full_dirty always force full canvas
+    const RectI c_first = select_gif_frame_crop_rect(true, false, mapped_1to1, 1000, 500);
+    CHECK(c_first.left == 0 && c_first.top == 0 && c_first.right == 1000 && c_first.bottom == 500);
+    const RectI c_full = select_gif_frame_crop_rect(false, true, mapped_1to1, 1000, 500);
+    CHECK(c_full.left == 0 && c_full.top == 0 && c_full.right == 1000 && c_full.bottom == 500);
+    // Small dirty rect is cropped for subsequent frames
+    const RectI c_small = select_gif_frame_crop_rect(false, false, mapped_1to1, 1000, 500);
+    CHECK(c_small.left == 20 && c_small.top == 10 && c_small.right == 120 && c_small.bottom == 90);
+    // Large dirty rect (>= 85% area) falls back to full canvas
+    const RectI c_large = select_gif_frame_crop_rect(false, false, RectI{.left = 0, .top = 0, .right = 950, .bottom = 480}, 1000, 500);
+    CHECK(c_large.left == 0 && c_large.top == 0 && c_large.right == 1000 && c_large.bottom == 500);
+
     // GIF detection helper
     CHECK(is_gif_capture("GIF", "C:\\clip.mp4"));
     CHECK(is_gif_capture("", "C:\\clip.gif"));

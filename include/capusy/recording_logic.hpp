@@ -312,6 +312,89 @@ struct RectI {
     int bottom = 0;
 };
 
+/// Computes the Windows 11 24H2+ `IGraphicsCaptureSession5::MinUpdateInterval` (in 100ns units)
+/// to throttle redundant DWM frame-pool copies on high-Hz monitors while keeping 2x Nyquist headroom.
+/// Enabled up to 120 FPS (e.g. 60 FPS -> 8.33 ms / 120 Hz cap; 120 FPS -> 4.17 ms / 240 Hz cap).
+[[nodiscard]] constexpr int64_t wgc_min_update_interval_100ns(uint32_t target_fps) noexcept {
+    if (target_fps == 0u || target_fps > 120u) return 0ll;
+    return 10'000'000ll / static_cast<int64_t>(static_cast<uint64_t>(target_fps) * 2ull);
+}
+
+/// Expands optional bounding box `acc` to include non-empty rectangle `r`.
+constexpr void union_rect_i(std::optional<RectI>& acc, RectI r) noexcept {
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    if (!acc) {
+        acc = r;
+        return;
+    }
+    acc->left = std::min(acc->left, r.left);
+    acc->top = std::min(acc->top, r.top);
+    acc->right = std::max(acc->right, r.right);
+    acc->bottom = std::max(acc->bottom, r.bottom);
+}
+
+/// Maps a source-space dirty rectangle (`0..src_w`, `0..src_h`) into output pixel coordinates (`0..out_w`, `0..out_h`),
+/// adding a small filter-kernel padding margin when scaling is active.
+[[nodiscard]] constexpr std::optional<RectI> map_dirty_rect_to_output(
+    RectI src_dirty, uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h) noexcept {
+    if (src_w == 0u || src_h == 0u || out_w == 0u || out_h == 0u) return std::nullopt;
+    const int sw = static_cast<int>(src_w);
+    const int sh = static_cast<int>(src_h);
+    const int ow = static_cast<int>(out_w);
+    const int oh = static_cast<int>(out_h);
+
+    const int sl = std::clamp(src_dirty.left, 0, sw);
+    const int st = std::clamp(src_dirty.top, 0, sh);
+    const int sr = std::clamp(src_dirty.right, 0, sw);
+    const int sb = std::clamp(src_dirty.bottom, 0, sh);
+    if (sr <= sl || sb <= st) return std::nullopt;
+
+    if (src_w == out_w && src_h == out_h) {
+        return RectI{.left = sl, .top = st, .right = sr, .bottom = sb};
+    }
+
+    constexpr int SCALE_PAD = 2;
+    const auto ol = static_cast<int>((static_cast<int64_t>(sl) * ow) / sw);
+    const auto ot = static_cast<int>((static_cast<int64_t>(st) * oh) / sh);
+    const auto or_ = static_cast<int>(((static_cast<int64_t>(sr) * ow) + sw - 1) / sw);
+    const auto ob = static_cast<int>(((static_cast<int64_t>(sb) * oh) + sh - 1) / sh);
+    const RectI mapped{
+        .left = std::clamp(ol - SCALE_PAD, 0, ow),
+        .top = std::clamp(ot - SCALE_PAD, 0, oh),
+        .right = std::clamp(or_ + SCALE_PAD, 0, ow),
+        .bottom = std::clamp(ob + SCALE_PAD, 0, oh),
+    };
+    if (mapped.right <= mapped.left || mapped.bottom <= mapped.top) return std::nullopt;
+    return mapped;
+}
+
+/// Chooses the final GIF frame encode rectangle (`[0..out_w, 0..out_h)`), forcing full-frame on frame 0,
+/// when dirty tracking is unavailable, when coordinates exceed GIF 16-bit offsets, or when >= 85% of the frame changed.
+[[nodiscard]] constexpr RectI select_gif_frame_crop_rect(
+    bool is_first_frame, bool full_dirty, std::optional<RectI> out_dirty, uint32_t out_w, uint32_t out_h) noexcept {
+    const RectI full{
+        .left = 0,
+        .top = 0,
+        .right = static_cast<int>(out_w),
+        .bottom = static_cast<int>(out_h),
+    };
+    if (is_first_frame || full_dirty || !out_dirty || out_w == 0u || out_h == 0u) return full;
+
+    const RectI r{
+        .left = std::clamp(out_dirty->left, 0, full.right),
+        .top = std::clamp(out_dirty->top, 0, full.bottom),
+        .right = std::clamp(out_dirty->right, 0, full.right),
+        .bottom = std::clamp(out_dirty->bottom, 0, full.bottom),
+    };
+    if (r.right <= r.left || r.bottom <= r.top) return full;
+    if (r.left > 0xFFFF || r.top > 0xFFFF) return full;
+
+    const uint64_t crop_area = static_cast<uint64_t>(r.right - r.left) * static_cast<uint64_t>(r.bottom - r.top);
+    const uint64_t full_area = static_cast<uint64_t>(out_w) * static_cast<uint64_t>(out_h);
+    if (crop_area * 100ull >= full_area * 85ull) return full;
+    return r;
+}
+
 /// Returns true when a floating recording pill of height `pill_h` cannot sit cleanly
 /// below or above `region` inside `work_area` without overlapping `region`
 /// (e.g. full-screen or maximized recordings), so tray-icon controls should be used instead.
