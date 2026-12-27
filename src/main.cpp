@@ -63,6 +63,7 @@ struct EncodeJob {
     int64_t created_at = 0;
     ImageFormat image_format = ImageFormat::Png;
     int image_quality = 90;
+    bool auto_copy_clipboard = false;
     WindowInfo window_info;
 };
 
@@ -485,7 +486,7 @@ private:
 
         bool copied = false;
         if (sh_.settings.auto_copy_clipboard) {
-            copied = copy_capture_to_clipboard(res.path.wstring(), false, nullptr, &sh_.clipboard_tracker, sh_.capture_pool);
+            copied = copy_capture_to_clipboard(res.path.wstring(), false, {}, &sh_.clipboard_tracker, sh_.gfx.wic());
         }
         if (history_win_->visible()) history_win_->reload_entries(false);
         if (sh_.settings.show_corner_toast) {
@@ -526,7 +527,7 @@ private:
 
                 const uint32_t cap_w = job.raster ? job.raster->w : 0u;
                 const uint32_t cap_h = job.raster ? job.raster->h : 0u;
-                const bool need_memory_png = (job.image_format == ImageFormat::Png);
+                const bool need_memory_png = (job.image_format == ImageFormat::Png) && job.auto_copy_clipboard;
 
                 uint64_t byte_size = 0;
                 bool ok = false;
@@ -543,8 +544,8 @@ private:
                         job.state->publish_encoded({}, false);
                     }
                 } else {
-                    // Non-PNG formats (BMP, TIFF, JPEG) are never read from RAM by the clipboard:
-                    // stream directly to disk to avoid 25-50 MiB transient buffers.
+                    // Non-PNG formats (BMP, TIFF, JPEG) and PNGs when auto-copy is disabled never need
+                    // an in-memory clipboard buffer: stream directly to disk with zero full-file RAM buffer.
                     ok = job.raster && save_raster_image(*job.raster, job.path, job.image_format, job.image_quality,
                                                          &byte_size, wic.get(), &encode_scratch);
                     job.raster.reset();
@@ -672,6 +673,8 @@ private:
             KillTimer(tray_hwnd_, TIMER_CLIPBOARD_TRIM);
         }
 
+        const bool auto_copy = sh_.settings.auto_copy_clipboard;
+
         // 1. Start in-memory encoding + disk write + SQLite insert in parallel on background workers.
         EncodeJob job{
             .job_id = job_id,
@@ -682,6 +685,7 @@ private:
             .created_at = created_at,
             .image_format = fmt,
             .image_quality = sh_.settings.image_quality,
+            .auto_copy_clipboard = auto_copy,
             .window_info = win_info,
         };
         {
@@ -712,14 +716,13 @@ private:
         }
 
         // 3. Show the corner thumbnail toast immediately with a "Saving…" state (zero disk wait).
-        const bool auto_copy = sh_.settings.auto_copy_clipboard;
         if (sh_.settings.show_corner_toast) {
             toast_win_->show_capture(L"", shared_raster.get(), cap_w, cap_h, false, false, L"MP4", 0, true, job_id);
         }
 
         // 4. Put the in-memory capture on the clipboard immediately (instant CF_DIB, zero Shell/disk stalls).
         if (auto_copy) {
-            const bool copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker, sh_.capture_pool);
+            const bool copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker, sh_.gfx.wic());
             if (sh_.settings.show_corner_toast) {
                 toast_win_->update_capture_copied(job_id, copied);
             }
@@ -899,6 +902,7 @@ private:
         if (any_ui_active()) return;
         if (tray_hwnd_) KillTimer(tray_hwnd_, TIMER_CLIPBOARD_TRIM);
         if (history_win_) history_win_->release_idle_resources();
+        if (toast_win_) toast_win_->release_idle_resources();
         sh_.clipboard_tracker.trim_all();
         if (sh_.capture_pool) sh_.capture_pool->trim();
         sh_.wgc_staging.reset();

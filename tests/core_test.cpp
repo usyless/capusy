@@ -1577,6 +1577,28 @@ static void test_dead_space_and_bgr_conversion() {
             CHECK(dst[g] == 0xCCu);
         }
     }
+
+    // 7. SSE2 + scalar BGRA opaque-alpha row copy across varied widths and unaligned offsets
+    for (uint32_t w : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u}) {
+        std::vector<uint8_t> src((static_cast<size_t>(w) * 4u) + 4u, 0x00u);
+        for (uint32_t x = 0; x < w; ++x) {
+            src[(x * 4u) + 0u] = static_cast<uint8_t>((x * 17u) + 5u);
+            src[(x * 4u) + 1u] = static_cast<uint8_t>((x * 31u) + 9u);
+            src[(x * 4u) + 2u] = static_cast<uint8_t>((x * 53u) + 13u);
+            src[(x * 4u) + 3u] = static_cast<uint8_t>((x * 71u) & 0xFFu);
+        }
+        std::vector<uint8_t> dst((static_cast<size_t>(w) * 4u) + 16u, 0xAAu);
+        copy_bgra_opaque_row(src.data(), dst.data(), w);
+        for (uint32_t x = 0; x < w; ++x) {
+            CHECK(dst[(x * 4u) + 0u] == src[(x * 4u) + 0u]);
+            CHECK(dst[(x * 4u) + 1u] == src[(x * 4u) + 1u]);
+            CHECK(dst[(x * 4u) + 2u] == src[(x * 4u) + 2u]);
+            CHECK(dst[(x * 4u) + 3u] == 0xFFu);
+        }
+        for (size_t g = static_cast<size_t>(w) * 4u; g < dst.size(); ++g) {
+            CHECK(dst[g] == 0xAAu);
+        }
+    }
 }
 
 int main() {

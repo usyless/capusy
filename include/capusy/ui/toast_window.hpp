@@ -123,14 +123,22 @@ public:
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
                 (void)target_.dc()->CreateBitmap(D2D1::SizeU(raster->w, raster->h), raster->pixels.data(), raster->w * 4u, &props, &thumb_bmp_);
             } else {
-                // Fast downsample on CPU into a temporary non-zero-initialized ByteBuffer (released right after GPU upload)
+                // Fast downsample on CPU using a reusable small scratch buffer (or capture_pool for >= 1 MiB)
                 const auto [sw, sh_px] = fit_scaled_size(raster->w, raster->h, std::max<uint32_t>(max_side, 512u));
                 const size_t byte_size = static_cast<size_t>(sw) * sh_px * 4u;
-                ByteBuffer scratch = sh_.capture_pool ? sh_.capture_pool->acquire(byte_size) : ByteBuffer(byte_size);
+                ByteBuffer pooled_scratch;
+                ByteBuffer* scratch = nullptr;
+                if (byte_size < ByteBufferPool::DEFAULT_MIN_POOLED_BYTES || !sh_.capture_pool) {
+                    thumb_scratch_.resize_for_overwrite(byte_size);
+                    scratch = &thumb_scratch_;
+                } else {
+                    pooled_scratch = sh_.capture_pool->acquire(byte_size);
+                    scratch = &pooled_scratch;
+                }
                 for (uint32_t yy = 0; yy < sh_px; ++yy) {
                     const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * raster->h) / sh_px);
                     const auto* srow = reinterpret_cast<const uint32_t*>(raster->pixels.data() + (static_cast<size_t>(sy) * raster->w * 4u));
-                    auto* drow = reinterpret_cast<uint32_t*>(scratch.data() + (static_cast<size_t>(yy) * sw * 4u));
+                    auto* drow = reinterpret_cast<uint32_t*>(scratch->data() + (static_cast<size_t>(yy) * sw * 4u));
                     for (uint32_t xx = 0; xx < sw; ++xx) {
                         const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * raster->w) / sw);
                         drow[xx] = srow[sx];
@@ -139,7 +147,7 @@ public:
                 const auto props = D2D1::BitmapProperties1(
                     D2D1_BITMAP_OPTIONS_NONE,
                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-                (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch.data(), sw * 4u, &props, &thumb_bmp_);
+                (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch->data(), sw * 4u, &props, &thumb_bmp_);
             }
         }
 
@@ -294,8 +302,15 @@ public:
         if (was && sh_.on_visibility_changed) sh_.on_visibility_changed();
     }
 
+    void release_idle_resources() noexcept {
+        if (!shown_) {
+            thumb_scratch_.reset();
+        }
+    }
+
     void reset_gpu() noexcept {
         thumb_bmp_.reset();
+        thumb_scratch_.reset();
         target_.release();
         full_dirty_ = true;
         reset_draw_cache();
@@ -735,6 +750,7 @@ private:
     HWND hwnd_ = nullptr;
     WindowTarget target_;
     wil::com_ptr<ID2D1Bitmap1> thumb_bmp_;
+    ByteBuffer thumb_scratch_;
     std::wstring path_;
     int64_t entry_id_ = 0;
     uint64_t capture_job_id_ = 0;

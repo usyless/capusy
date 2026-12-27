@@ -124,7 +124,10 @@ public:
         };
     }
 
-    /// Acquires a single staging texture of at least `min_w x min_h` on `dev`.
+    static constexpr size_t MAX_CACHED_ENTRIES = 4u;
+
+    /// Acquires a single staging texture of at least `min_w x min_h` on `dev` without monotonically
+    /// inflating cached textures into cross-dimension unions.
     [[nodiscard]] ID3D11Texture2D* acquire_single(ID3D11Device* dev, UINT min_w, UINT min_h) noexcept {
         if (!dev || min_w == 0u || min_h == 0u) return nullptr;
         validate_device(dev);
@@ -141,16 +144,35 @@ public:
         }
         if (best) return best->tex.get();
 
-        if (!entries_.empty()) {
-            Entry& target = entries_.front();
-            return recreate_entry(dev, target, std::max(target.w, min_w), std::max(target.h, min_h));
+        // Grow an entry that is strictly dominated by (min_w, min_h), avoiding dead-space unions.
+        Entry* dominated = nullptr;
+        uint64_t dom_area = 0;
+        for (Entry& e : entries_) {
+            if (e.w <= min_w && e.h <= min_h) {
+                const uint64_t area = static_cast<uint64_t>(e.w) * e.h;
+                if (!dominated || area > dom_area) {
+                    dom_area = area;
+                    dominated = &e;
+                }
+            }
         }
-        try {
-            entries_.emplace_back();
-        } catch (...) {
-            return nullptr;
+        if (dominated) {
+            return recreate_entry(dev, *dominated, min_w, min_h);
         }
-        return recreate_entry(dev, entries_.back(), min_w, min_h);
+
+        if (entries_.size() < MAX_CACHED_ENTRIES) {
+            try {
+                entries_.emplace_back();
+            } catch (...) {
+                return nullptr;
+            }
+            return recreate_entry(dev, entries_.back(), min_w, min_h);
+        }
+
+        const auto smallest = std::ranges::min_element(entries_, [](const Entry& a, const Entry& b) noexcept {
+            return (static_cast<uint64_t>(a.w) * a.h) < (static_cast<uint64_t>(b.w) * b.h);
+        });
+        return recreate_entry(dev, *smallest, min_w, min_h);
     }
 
     /// Acquires `sizes.size()` distinct staging textures upfront (one per monitor slot) so all
@@ -186,26 +208,50 @@ public:
                 }
             }
 
-            // Pass 2: grow an unused entry or allocate a new one for remaining slots.
+            // Pass 2: grow a dominated unused entry, allocate a new entry up to cap, or replace smallest unused entry.
+            const size_t entry_cap = std::max(sizes.size(), MAX_CACHED_ENTRIES);
             for (size_t si = 0; si < sizes.size(); ++si) {
                 const auto [rw, rh] = sizes[si];
                 if (rw == 0u || rh == 0u || out[si] != nullptr) continue;
-                size_t reuse_ei = entries_.size();
+
+                size_t dom_ei = entries_.size();
+                uint64_t dom_area = 0;
                 for (size_t ei = 0; ei < entries_.size(); ++ei) {
-                    if (!used[ei]) {
-                        reuse_ei = ei;
-                        break;
+                    if (used[ei]) continue;
+                    if (entries_[ei].w <= rw && entries_[ei].h <= rh) {
+                        const uint64_t area = static_cast<uint64_t>(entries_[ei].w) * entries_[ei].h;
+                        if (dom_ei == entries_.size() || area > dom_area) {
+                            dom_area = area;
+                            dom_ei = ei;
+                        }
                     }
                 }
-                if (reuse_ei < entries_.size()) {
-                    used[reuse_ei] = true;
-                    const UINT nw = std::max(entries_[reuse_ei].w, rw);
-                    const UINT nh = std::max(entries_[reuse_ei].h, rh);
-                    out[si] = recreate_entry(dev, entries_[reuse_ei], nw, nh);
-                } else {
+                if (dom_ei < entries_.size()) {
+                    used[dom_ei] = true;
+                    out[si] = recreate_entry(dev, entries_[dom_ei], rw, rh);
+                } else if (entries_.size() < entry_cap) {
                     entries_.emplace_back();
                     used.push_back(true);
                     out[si] = recreate_entry(dev, entries_.back(), rw, rh);
+                } else {
+                    size_t reuse_ei = entries_.size();
+                    uint64_t min_area = std::numeric_limits<uint64_t>::max();
+                    for (size_t ei = 0; ei < entries_.size(); ++ei) {
+                        if (used[ei]) continue;
+                        const uint64_t area = static_cast<uint64_t>(entries_[ei].w) * entries_[ei].h;
+                        if (area < min_area) {
+                            min_area = area;
+                            reuse_ei = ei;
+                        }
+                    }
+                    if (reuse_ei < entries_.size()) {
+                        used[reuse_ei] = true;
+                        out[si] = recreate_entry(dev, entries_[reuse_ei], rw, rh);
+                    } else {
+                        entries_.emplace_back();
+                        used.push_back(true);
+                        out[si] = recreate_entry(dev, entries_.back(), rw, rh);
+                    }
                 }
                 if (!out[si]) return false;
             }
@@ -540,13 +586,11 @@ inline std::optional<ui::Raster> wgc_capture_monitors_to_raster(
                 if (SUCCEEDED(wgc_ctx.ctx->Map(s->staging, 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
                     const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
                     for (UINT y = 0; y < s->ch; ++y) {
-                        const auto* srow = reinterpret_cast<const uint32_t*>(src_base + (static_cast<size_t>(y) * mapped.RowPitch));
-                        auto* drow = reinterpret_cast<uint32_t*>(
-                            out.pixels.data() + (static_cast<size_t>(s->dst_y + static_cast<int>(y)) * dst_stride) +
-                            (static_cast<size_t>(s->dst_x) * 4u));
-                        for (UINT x = 0; x < s->cw; ++x) {
-                            drow[x] = srow[x] | 0xFF000000u;
-                        }
+                        const uint8_t* srow = src_base + (static_cast<size_t>(y) * mapped.RowPitch);
+                        uint8_t* drow = out.pixels.data() +
+                                        (static_cast<size_t>(s->dst_y + static_cast<int>(y)) * dst_stride) +
+                                        (static_cast<size_t>(s->dst_x) * 4u);
+                        copy_bgra_opaque_row(srow, drow, s->cw);
                     }
                     wgc_ctx.ctx->Unmap(s->staging, 0);
                     covered_rects.push_back(CaptureRect{
@@ -987,11 +1031,9 @@ public:
         if (src_w == tw && src_h == th) {
             const size_t dst_stride = static_cast<size_t>(tw) * 4u;
             for (UINT y = 0; y < th; ++y) {
-                const auto* srow = reinterpret_cast<const uint32_t*>(src + (static_cast<size_t>(y) * src_pitch));
-                auto* drow = reinterpret_cast<uint32_t*>(thumb.pixels.data() + (static_cast<size_t>(y) * dst_stride));
-                for (UINT x = 0; x < tw; ++x) {
-                    drow[x] = srow[x] | 0xFF000000u;
-                }
+                const uint8_t* srow = src + (static_cast<size_t>(y) * src_pitch);
+                uint8_t* drow = thumb.pixels.data() + (static_cast<size_t>(y) * dst_stride);
+                copy_bgra_opaque_row(srow, drow, tw);
             }
         } else {
             wgc_detail::cpu_scale_bgra_bilinear(src, src_w, src_h, src_pitch, thumb.pixels.data(), tw, th);

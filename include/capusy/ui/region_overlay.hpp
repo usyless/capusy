@@ -2402,11 +2402,24 @@ private:
         ID3D11DeviceContext* ctx = sh_.gfx.d3d_context();
         if (!d3d || !ctx) return std::nullopt;
 
-        ID3D11Texture2D* staging = sh_.wgc_staging.acquire_single(d3d, sel_w, sel_h);
-        if (!staging) return std::nullopt;
+        struct Slice {
+            ID3D11Texture2D* src_tex = nullptr;
+            ID3D11Texture2D* staging = nullptr;
+            UINT src_x = 0;
+            UINT src_y = 0;
+            UINT dst_x = 0;
+            UINT dst_y = 0;
+            UINT w = 0;
+            UINT h = 0;
+        };
 
+        std::vector<Slice> slices;
+        std::vector<std::pair<UINT, UINT>> staging_sizes;
         std::vector<CaptureRect> covered;
+        slices.reserve(monitors_.size());
+        staging_sizes.reserve(monitors_.size());
         covered.reserve(monitors_.size());
+
         for (const auto& m : monitors_) {
             if (!m->frozen_tex) continue;
             const RECT isect = rect_intersect(selection_, m->info.rect);
@@ -2417,8 +2430,17 @@ private:
             const auto dst_y = static_cast<UINT>(isect.top - selection_.top);
             const auto iw = static_cast<UINT>(isect.right - isect.left);
             const auto ih = static_cast<UINT>(isect.bottom - isect.top);
-            const D3D11_BOX box{.left = src_x, .top = src_y, .front = 0, .right = src_x + iw, .bottom = src_y + ih, .back = 1};
-            ctx->CopySubresourceRegion(staging, 0, dst_x, dst_y, 0, m->frozen_tex.get(), 0, &box);
+            slices.push_back(Slice{
+                .src_tex = m->frozen_tex.get(),
+                .staging = nullptr,
+                .src_x = src_x,
+                .src_y = src_y,
+                .dst_x = dst_x,
+                .dst_y = dst_y,
+                .w = iw,
+                .h = ih,
+            });
+            staging_sizes.emplace_back(iw, ih);
             covered.push_back(CaptureRect{
                 .left = static_cast<int>(dst_x),
                 .top = static_cast<int>(dst_y),
@@ -2433,29 +2455,37 @@ private:
         const size_t total_bytes = static_cast<size_t>(sel_w) * sel_h * 4u;
         out.pixels = sh_.capture_pool ? sh_.capture_pool->acquire(total_bytes) : ByteBuffer(total_bytes);
 
-        if (covered.empty()) {
+        if (slices.empty()) {
             fill_dead_space_opaque_black(out.pixels.data(), cw, ch, {});
             return out;
         }
 
-        ctx->Flush();
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return std::nullopt;
-        const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
-        const size_t dst_stride = static_cast<size_t>(sel_w) * 4u;
-        for (const CaptureRect& r : covered) {
-            const auto span_w = static_cast<UINT>(r.right - r.left);
-            for (int y = r.top; y < r.bottom; ++y) {
-                const auto* srow = reinterpret_cast<const uint32_t*>(
-                    src_base + (static_cast<size_t>(y) * mapped.RowPitch) + (static_cast<size_t>(r.left) * 4u));
-                auto* drow = reinterpret_cast<uint32_t*>(
-                    out.pixels.data() + (static_cast<size_t>(y) * dst_stride) + (static_cast<size_t>(r.left) * 4u));
-                for (UINT x = 0; x < span_w; ++x) {
-                    drow[x] = srow[x] | 0xFF000000u;
-                }
-            }
+        std::vector<ID3D11Texture2D*> slot_stagings;
+        if (!sh_.wgc_staging.acquire_many(d3d, staging_sizes, slot_stagings) || slot_stagings.size() != slices.size()) {
+            return std::nullopt;
         }
-        ctx->Unmap(staging, 0);
+        for (size_t i = 0; i < slices.size(); ++i) {
+            slices[i].staging = slot_stagings[i];
+            const Slice& s = slices[i];
+            const D3D11_BOX box{.left = s.src_x, .top = s.src_y, .front = 0, .right = s.src_x + s.w, .bottom = s.src_y + s.h, .back = 1};
+            ctx->CopySubresourceRegion(s.staging, 0, 0, 0, 0, s.src_tex, 0, &box);
+        }
+
+        ctx->Flush();
+        const size_t dst_stride = static_cast<size_t>(sel_w) * 4u;
+        for (const Slice& s : slices) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(ctx->Map(s.staging, 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return std::nullopt;
+            const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+            for (UINT y = 0; y < s.h; ++y) {
+                const uint8_t* srow = src_base + (static_cast<size_t>(y) * mapped.RowPitch);
+                uint8_t* drow = out.pixels.data() +
+                                (static_cast<size_t>(s.dst_y + y) * dst_stride) +
+                                (static_cast<size_t>(s.dst_x) * 4u);
+                copy_bgra_opaque_row(srow, drow, s.w);
+            }
+            ctx->Unmap(s.staging, 0);
+        }
 
         fill_dead_space_opaque_black(out.pixels.data(), cw, ch, covered);
         return out;
@@ -2537,7 +2567,34 @@ private:
         if (!rt_tex || !d3d || !ctx) {
             return readback_selection_unannotated();
         }
-        ID3D11Texture2D* staging = sh_.wgc_staging.acquire_single(d3d, sel_w, sel_h);
+        bool fits_single_monitor = false;
+        for (const auto& m : monitors_) {
+            const LONG mw = m->info.rect.right - m->info.rect.left;
+            const LONG mh = m->info.rect.bottom - m->info.rect.top;
+            if (std::cmp_greater_equal(mw, sel_w) && std::cmp_greater_equal(mh, sel_h)) {
+                fits_single_monitor = true;
+                break;
+            }
+        }
+
+        wil::com_ptr<ID3D11Texture2D> transient_staging;
+        ID3D11Texture2D* staging = nullptr;
+        if (fits_single_monitor) {
+            staging = sh_.wgc_staging.acquire_single(d3d, sel_w, sel_h);
+        } else {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = sel_w;
+            sd.Height = sel_h;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (SUCCEEDED(d3d->CreateTexture2D(&sd, nullptr, &transient_staging))) {
+                staging = transient_staging.get();
+            }
+        }
         if (!staging) {
             return readback_selection_unannotated();
         }
@@ -2558,11 +2615,9 @@ private:
         const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
         const size_t dst_stride = static_cast<size_t>(sel_w) * 4u;
         for (UINT y = 0; y < sel_h; ++y) {
-            const auto* srow = reinterpret_cast<const uint32_t*>(src_base + (static_cast<size_t>(y) * mapped.RowPitch));
-            auto* drow = reinterpret_cast<uint32_t*>(out.pixels.data() + (static_cast<size_t>(y) * dst_stride));
-            for (UINT x = 0; x < sel_w; ++x) {
-                drow[x] = srow[x] | 0xFF000000u;
-            }
+            const uint8_t* srow = src_base + (static_cast<size_t>(y) * mapped.RowPitch);
+            uint8_t* drow = out.pixels.data() + (static_cast<size_t>(y) * dst_stride);
+            copy_bgra_opaque_row(srow, drow, sel_w);
         }
         ctx->Unmap(staging, 0);
         return out;

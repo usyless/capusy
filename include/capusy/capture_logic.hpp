@@ -525,6 +525,42 @@ inline uint32_t convert_bgra_row_to_bgr24_ssse3(const uint8_t* src_bgra, uint8_t
 } // namespace detail
 #endif
 
+/// Copies one scanline of `width` 32bpp BGRA pixels from `src_bgra` to `dst_bgra`, forcing every
+/// pixel's alpha channel to `0xFF` (opaque). Uses SSE2 (`_mm_or_si128`, 4 pixels/iter, unrolled 4x)
+/// when available, with a `__restrict` scalar fallback for tails.
+inline void copy_bgra_opaque_row(const uint8_t* __restrict src_bgra,
+                                 uint8_t* __restrict dst_bgra,
+                                 uint32_t width) noexcept {
+    if (!src_bgra || !dst_bgra || width == 0u) return;
+    uint32_t x = 0;
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+    for (; x + 16u <= width; x += 16u) {
+        const uint8_t* s = src_bgra + (static_cast<size_t>(x) * 4u);
+        uint8_t* d = dst_bgra + (static_cast<size_t>(x) * 4u);
+        const __m128i p0 = _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)), alpha_mask);
+        const __m128i p1 = _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16)), alpha_mask);
+        const __m128i p2 = _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 32)), alpha_mask);
+        const __m128i p3 = _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 48)), alpha_mask);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d), p0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), p1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), p2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 48), p3);
+    }
+    for (; x + 4u <= width; x += 4u) {
+        const uint8_t* s = src_bgra + (static_cast<size_t>(x) * 4u);
+        uint8_t* d = dst_bgra + (static_cast<size_t>(x) * 4u);
+        const __m128i p = _mm_or_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)), alpha_mask);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d), p);
+    }
+#endif
+    const auto* __restrict s32 = reinterpret_cast<const uint32_t*>(src_bgra);
+    auto* __restrict d32 = reinterpret_cast<uint32_t*>(dst_bgra);
+    for (; x < width; ++x) {
+        d32[x] = s32[x] | 0xFF000000u;
+    }
+}
+
 /// Converts one scanline of 32bpp BGRA pixels to 24bpp BGR, zeroing any trailing row-stride padding bytes.
 /// Uses SSSE3 `pshufb` (16 pixels -> 48 bytes per iteration) when available, with scalar fallback for tails.
 inline void convert_bgra_row_to_bgr24(const uint8_t* src_bgra, uint8_t* dst_bgr,

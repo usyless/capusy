@@ -168,6 +168,7 @@ public:
         sh_.thumbs.clear();
         saved_focus_id_ = (focused_row_ && focused_row_->entry.id > 0) ? focused_row_->entry.id : 0;
         decltype(pending_bmps_){}.swap(pending_bmps_);
+        thumb_scratch_.reset();
         pending_rows_.clear();
         pending_rows_.shrink_to_fit();
         page_cache_.clear();
@@ -211,6 +212,7 @@ public:
             sel_summary_ = {};
             sel_summary_dirty_ = true;
             decltype(pending_bmps_){}.swap(pending_bmps_);
+            thumb_scratch_.reset();
         }
     }
 
@@ -559,17 +561,25 @@ private:
         } else {
             const auto [sw, sh_px] = fit_scaled_size(r.w, r.h, max_side);
             const size_t byte_size = static_cast<size_t>(sw) * sh_px * 4u;
-            ByteBuffer scratch = sh_.capture_pool ? sh_.capture_pool->acquire(byte_size) : ByteBuffer(byte_size);
+            ByteBuffer pooled_scratch;
+            ByteBuffer* scratch = nullptr;
+            if (byte_size < ByteBufferPool::DEFAULT_MIN_POOLED_BYTES || !sh_.capture_pool) {
+                thumb_scratch_.resize_for_overwrite(byte_size);
+                scratch = &thumb_scratch_;
+            } else {
+                pooled_scratch = sh_.capture_pool->acquire(byte_size);
+                scratch = &pooled_scratch;
+            }
             for (uint32_t yy = 0; yy < sh_px; ++yy) {
                 const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * r.h) / sh_px);
                 const auto* srow = reinterpret_cast<const uint32_t*>(r.pixels.data() + (static_cast<size_t>(sy) * r.w * 4u));
-                auto* drow = reinterpret_cast<uint32_t*>(scratch.data() + (static_cast<size_t>(yy) * sw * 4u));
+                auto* drow = reinterpret_cast<uint32_t*>(scratch->data() + (static_cast<size_t>(yy) * sw * 4u));
                 for (uint32_t xx = 0; xx < sw; ++xx) {
                     const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * r.w) / sw);
                     drow[xx] = srow[sx];
                 }
             }
-            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch.data(), sw * 4u, &props, &bmp);
+            (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch->data(), sw * 4u, &props, &bmp);
         }
         return bmp;
     }
@@ -2272,7 +2282,7 @@ private:
         if (items.empty()) return;
         if (items.size() == 1 && is_pending_id(items[0].id)) {
             if (const PendingCapture* p = sh_.find_pending_by_entry_id(items[0].id)) {
-                (void)copy_live_capture_to_clipboard(p->raster, p->state, &sh_.clipboard_tracker, sh_.capture_pool);
+                (void)copy_live_capture_to_clipboard(p->raster, p->state, &sh_.clipboard_tracker, sh_.gfx.wic());
             }
             return;
         }
@@ -2284,7 +2294,7 @@ private:
         }
         if (paths.empty()) return;
         const bool single_image = (paths.size() == 1 && items.size() == 1 && items[0].kind == CaptureKind::Image);
-        (void)copy_captures_to_clipboard(paths, single_image, nullptr, &sh_.clipboard_tracker, sh_.capture_pool);
+        (void)copy_captures_to_clipboard(paths, single_image, {}, &sh_.clipboard_tracker, sh_.gfx.wic());
     }
 
     void reveal_selected_entries() {
@@ -3138,6 +3148,7 @@ private:
     std::vector<int64_t> search_ids_;
     std::vector<RowItem> pending_rows_;
     std::unordered_map<int64_t, PendingBitmaps> pending_bmps_;
+    ByteBuffer thumb_scratch_;
     float loading_phase_ = 0.0f;
     mutable std::vector<CachedPage> page_cache_;
     mutable uint64_t page_clock_ = 0;

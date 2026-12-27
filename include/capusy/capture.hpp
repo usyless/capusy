@@ -804,7 +804,8 @@ private:
 
 /// Encodes an opaque 32bpp BGRA raster into an in-memory `ui::ByteBuffer` via WIC (PNG, JPEG, BMP, TIFF),
 /// without touching the filesystem. Streams 24bpp BGR in L2-cache-friendly strips via `WritePixels()`
-/// directly into a pooled `ByteBufferStream` and compacts large unused slack capacity before returning.
+/// directly into a pooled `ByteBufferStream` (skipping `shrink_to_fit()` when pooled so the buffer
+/// stays pooled without an extra allocation/copy, and compacting large slack for unpooled callers).
 [[nodiscard]] inline std::optional<ui::ByteBuffer> encode_raster_image(
     const ui::Raster& raster, ImageFormat format = ImageFormat::Png,
     int quality = 90, IWICImagingFactory* shared_wic = nullptr,
@@ -830,7 +831,7 @@ private:
     switch (format) {
         case ImageFormat::Bmp: est_reserve = raw_bgr_bytes + 128u; break;
         case ImageFormat::Tiff: est_reserve = raw_bgr_bytes + 4096u; break;
-        case ImageFormat::Png: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 3u, 64ull << 10u, 16ull << 20u); break;
+        case ImageFormat::Png: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 12u, 256ull << 10u, 4ull << 20u); break;
         case ImageFormat::Jpeg: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 6u, 64ull << 10u, 8ull << 20u); break;
     }
     wil::com_ptr<detail::ByteBufferStream> mem_stream;
@@ -844,7 +845,7 @@ private:
     }
     stream.reset();
 
-    ui::ByteBuffer out = mem_stream->take_bytes(true);
+    ui::ByteBuffer out = mem_stream->take_bytes(buffer_pool == nullptr);
     if (out.empty()) return std::nullopt;
     return out;
 }

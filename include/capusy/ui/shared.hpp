@@ -142,7 +142,7 @@ struct ClipboardPayload {
     std::vector<std::wstring> static_paths;
     bool static_single_is_image = false;
     bool static_single_is_png = false;
-    std::weak_ptr<ByteBufferPool> buffer_pool;
+    wil::com_ptr<IWICImagingFactory> wic;
 
     mutable std::mutex mx;
     std::shared_ptr<const Raster> raster;
@@ -550,6 +550,44 @@ inline HGLOBAL alloc_hglobal_bytes(const void* data, size_t n) noexcept {
     return h;
 }
 
+/// Streams a file directly into a newly allocated `HGLOBAL` via `CreateFileW` + `ReadFile`
+/// with an upfront size check (zero intermediate buffer and zero extra copy).
+inline HGLOBAL alloc_hglobal_from_file(const std::wstring& path, size_t max_bytes = 128ull << 20u) noexcept {
+    if (path.empty() || max_bytes == 0u) return nullptr;
+    const wil::unique_hfile file{CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)};
+    if (!file) return nullptr;
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(file.get(), &fsz) || fsz.QuadPart <= 0 || std::cmp_greater_equal(fsz.QuadPart, max_bytes)) {
+        return nullptr;
+    }
+
+    const auto total = static_cast<size_t>(fsz.QuadPart);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, total);
+    if (!h) return nullptr;
+    auto* dst = static_cast<uint8_t*>(GlobalLock(h));
+    if (!dst) {
+        GlobalFree(h);
+        return nullptr;
+    }
+
+    size_t offset = 0;
+    while (offset < total) {
+        const auto chunk = static_cast<DWORD>(std::min<size_t>(total - offset, 64ull << 20u));
+        DWORD got = 0;
+        if (!ReadFile(file.get(), dst + offset, chunk, &got, nullptr) || got == 0u) {
+            GlobalUnlock(h);
+            GlobalFree(h);
+            return nullptr;
+        }
+        offset += got;
+    }
+    GlobalUnlock(h);
+    return h;
+}
+
 /// Builds a bottom-up 32bpp `CF_DIB` HGLOBAL directly from a top-down BGRA `Raster` in a single pass.
 inline HGLOBAL alloc_hglobal_dib_from_raster(const Raster& image) noexcept {
     if (image.w == 0 || image.h == 0) return nullptr;
@@ -583,6 +621,113 @@ inline HGLOBAL alloc_hglobal_dib_from_raster(const Raster& image) noexcept {
     }
     GlobalUnlock(h);
     return h;
+}
+
+/// Decodes an image file into a bottom-up 32bpp `CF_DIB` HGLOBAL without repopulating `capture_pool`.
+/// For normal EXIF orientation (1), decodes strip-by-strip (~1 MiB scratch) directly into the HGLOBAL,
+/// eliminating the full-frame intermediate `Raster` allocation and copy.
+inline HGLOBAL alloc_hglobal_dib_from_file(const std::wstring& path, IWICImagingFactory* shared_wic = nullptr) {
+    if (path.empty()) return nullptr;
+    constexpr uint64_t MAX_DIB_PIXELS = 1ull << 28u;
+
+    wil::com_ptr<IWICImagingFactory> owned_wic;
+    IWICImagingFactory* wic = shared_wic;
+    if (!wic) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&owned_wic)))) {
+            return nullptr;
+        }
+        wic = owned_wic.get();
+    }
+
+    wil::com_ptr<IWICBitmapDecoder> dec;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec))) {
+        return nullptr;
+    }
+    wil::com_ptr<IWICBitmapFrameDecode> frame;
+    if (FAILED(dec->GetFrame(0, &frame))) return nullptr;
+
+    UINT w = 0;
+    UINT h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0u || h == 0u) return nullptr;
+    const uint64_t total_pixels = static_cast<uint64_t>(w) * h;
+    if (total_pixels > MAX_DIB_PIXELS || w > (std::numeric_limits<UINT>::max() / 4u) ||
+        total_pixels > (std::numeric_limits<UINT>::max() / 4u)) {
+        return nullptr;
+    }
+
+    USHORT orientation = 1;
+    wil::com_ptr<IWICMetadataQueryReader> meta;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(&meta))) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        if (SUCCEEDED(meta->GetMetadataByName(L"System.Photo.Orientation", &v)) && v.vt == VT_UI2) {
+            orientation = v.uiVal;
+        }
+        PropVariantClear(&v);
+    }
+
+    // Rotated/flipped EXIF images fall back to full unpooled decode (never repopulating capture_pool).
+    if (orientation >= 2u && orientation <= 8u) {
+        if (const auto decoded = decode_image(path, 0, false, wic, MAX_DIB_PIXELS, nullptr, nullptr)) {
+            return alloc_hglobal_dib_from_raster(*decoded);
+        }
+        return nullptr;
+    }
+
+    wil::com_ptr<IWICFormatConverter> conv;
+    if (FAILED(wic->CreateFormatConverter(&conv)) ||
+        FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return nullptr;
+    }
+
+    const size_t stride = static_cast<size_t>(w) * 4u;
+    const size_t byte_size = static_cast<size_t>(total_pixels) * 4u;
+    constexpr size_t TARGET_STRIP_BYTES = 1ull << 20u; // ~1 MiB scratch
+    const auto max_rows_for_budget = static_cast<UINT>(std::max<size_t>(1u, TARGET_STRIP_BYTES / stride));
+    const UINT strip_rows = std::min<UINT>({h, 64u, max_rows_for_budget});
+    ByteBuffer strip_buf(static_cast<size_t>(strip_rows) * stride);
+
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + byte_size);
+    if (!hg) return nullptr;
+    auto* dst = static_cast<uint8_t*>(GlobalLock(hg));
+    if (!dst) {
+        GlobalFree(hg);
+        return nullptr;
+    }
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h); // bottom-up
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(byte_size);
+    std::memcpy(dst, &bih, sizeof(bih));
+    uint8_t* pixels_dst = dst + sizeof(BITMAPINFOHEADER);
+
+    for (UINT y = 0; y < h; y += strip_rows) {
+        const UINT rows = std::min<UINT>(strip_rows, h - y);
+        const WICRect rc{
+            .X = 0,
+            .Y = static_cast<INT>(y),
+            .Width = static_cast<INT>(w),
+            .Height = static_cast<INT>(rows),
+        };
+        const auto strip_bytes = static_cast<UINT>(static_cast<size_t>(rows) * stride);
+        if (FAILED(conv->CopyPixels(&rc, static_cast<UINT>(stride), strip_bytes, strip_buf.data()))) {
+            GlobalUnlock(hg);
+            GlobalFree(hg);
+            return nullptr;
+        }
+        for (UINT r = 0; r < rows; ++r) {
+            std::memcpy(pixels_dst + (stride * (h - 1u - (y + r))),
+                        strip_buf.data() + (stride * r), stride);
+        }
+    }
+
+    GlobalUnlock(hg);
+    return hg;
 }
 
 inline HGLOBAL alloc_hglobal_hdrop(std::span<const std::wstring> paths) noexcept {
@@ -624,11 +769,11 @@ public:
     /// Live in-memory screenshot capture (zero wait for disk/SQLite on `OleSetClipboard` and `CF_DIB`).
     ClipboardDataObject(std::shared_ptr<const Raster> raster,
                         std::shared_ptr<CapturePipelineState> state,
-                        const std::shared_ptr<ByteBufferPool>& buffer_pool = {})
+                        IWICImagingFactory* shared_wic = nullptr)
         : payload_{std::make_shared<ClipboardPayload>()} {
         payload_->raster = std::move(raster);
         payload_->state = std::move(state);
-        payload_->buffer_pool = buffer_pool;
+        payload_->wic = shared_wic;
         init_formats();
     }
 
@@ -642,12 +787,12 @@ public:
                         std::shared_ptr<const Raster> raster = {},
                         std::string png_bytes = {},
                         bool single_is_png = false,
-                        const std::shared_ptr<ByteBufferPool>& buffer_pool = {})
+                        IWICImagingFactory* shared_wic = nullptr)
         : payload_{std::make_shared<ClipboardPayload>()} {
         payload_->static_paths = std::move(paths);
         payload_->static_single_is_image = single_is_image;
         payload_->static_single_is_png = single_is_png || !png_bytes.empty();
-        payload_->buffer_pool = buffer_pool;
+        payload_->wic = shared_wic;
         payload_->raster = std::move(raster);
         if (!png_bytes.empty()) {
             payload_->static_png = std::make_shared<const std::string>(std::move(png_bytes));
@@ -707,10 +852,7 @@ public:
                         fallback_path = payload_->static_paths.data();
                     }
                     if (fallback_path) {
-                        const auto pool = payload_->buffer_pool.lock();
-                        if (const auto decoded = decode_image(*fallback_path, 0, false, nullptr, 0, nullptr, pool.get())) {
-                            h = alloc_hglobal_dib_from_raster(*decoded);
-                        }
+                        h = alloc_hglobal_dib_from_file(*fallback_path, payload_->wic.get());
                     }
                 }
             } else if (pfe->cfFormat == clipboard_format_png()) {
@@ -734,10 +876,7 @@ public:
                     }
                 }
                 if (!h && fallback_path) {
-                    if (const auto bytes = ulp::fs::read_as_bytes(*fallback_path);
-                        bytes && !bytes->empty() && bytes->size() < (128ull << 20u)) {
-                        h = alloc_hglobal_bytes(bytes->data(), bytes->size());
-                    }
+                    h = alloc_hglobal_from_file(*fallback_path);
                 }
             } else if (pfe->cfFormat == CF_HDROP) {
                 if (payload_->state) {
@@ -863,10 +1002,10 @@ inline bool ole_set_clipboard_with_retry(IDataObject* obj) noexcept {
 inline bool copy_live_capture_to_clipboard(std::shared_ptr<const Raster> raster,
                                            std::shared_ptr<CapturePipelineState> state,
                                            ClipboardTrimTracker* tracker = nullptr,
-                                           const std::shared_ptr<ByteBufferPool>& buffer_pool = {}) {
+                                           IWICImagingFactory* shared_wic = nullptr) {
     if (!raster && !state) return false;
     wil::com_ptr<ClipboardDataObject> obj;
-    obj.attach(new (std::nothrow) ClipboardDataObject(std::move(raster), std::move(state), buffer_pool));
+    obj.attach(new (std::nothrow) ClipboardDataObject(std::move(raster), std::move(state), shared_wic));
     if (!obj) return false;
     const bool ok = ole_set_clipboard_with_retry(obj.get());
     if (ok && tracker) tracker->track(obj->payload());
@@ -874,34 +1013,33 @@ inline bool copy_live_capture_to_clipboard(std::shared_ptr<const Raster> raster,
 }
 
 inline bool copy_captures_to_clipboard(std::span<const std::wstring> paths, bool single_is_image,
-                                       const Raster* raster = nullptr,
+                                       std::shared_ptr<const Raster> raster = {},
                                        ClipboardTrimTracker* tracker = nullptr,
-                                       const std::shared_ptr<ByteBufferPool>& buffer_pool = {}) {
+                                       IWICImagingFactory* shared_wic = nullptr) {
     if (paths.empty()) return false;
     std::vector<std::wstring> path_list(paths.begin(), paths.end());
     std::shared_ptr<const Raster> owned_raster;
     const bool lazy_single_image = (path_list.size() == 1 && single_is_image);
     bool lazy_single_png = false;
     if (lazy_single_image) {
-        if (raster) {
-            owned_raster = std::make_shared<Raster>(*raster);
-        }
+        owned_raster = std::move(raster);
         const std::wstring& p0 = path_list[0];
         lazy_single_png = p0.size() >= 4 && _wcsicmp(p0.c_str() + (p0.size() - 4), L".png") == 0;
     }
     wil::com_ptr<ClipboardDataObject> obj;
     obj.attach(new (std::nothrow) ClipboardDataObject(
-        std::move(path_list), lazy_single_image, std::move(owned_raster), {}, lazy_single_png, buffer_pool));
+        std::move(path_list), lazy_single_image, std::move(owned_raster), {}, lazy_single_png, shared_wic));
     if (!obj) return false;
     const bool ok = ole_set_clipboard_with_retry(obj.get());
     if (ok && tracker) tracker->track(obj->payload());
     return ok;
 }
 
-inline bool copy_capture_to_clipboard(const std::wstring& path, bool is_image, const Raster* raster = nullptr,
+inline bool copy_capture_to_clipboard(const std::wstring& path, bool is_image,
+                                      std::shared_ptr<const Raster> raster = {},
                                       ClipboardTrimTracker* tracker = nullptr,
-                                      const std::shared_ptr<ByteBufferPool>& buffer_pool = {}) {
-    return copy_captures_to_clipboard(std::span<const std::wstring>{&path, 1}, is_image, raster, tracker, buffer_pool);
+                                      IWICImagingFactory* shared_wic = nullptr) {
+    return copy_captures_to_clipboard(std::span<const std::wstring>{&path, 1}, is_image, std::move(raster), tracker, shared_wic);
 }
 
 } // namespace capusy::ui
