@@ -64,6 +64,7 @@ struct EncodeJob {
     ImageFormat image_format = ImageFormat::Png;
     int image_quality = 90;
     bool auto_copy_clipboard = false;
+    bool need_preview_downsample = false;
     WindowInfo window_info;
 };
 
@@ -173,6 +174,7 @@ private:
     void wire_callbacks() {
         sh_.gfx.on_device_changed = [this] {
             sh_.wgc_staging.reset();
+            sh_.clear_pending_gpu_bitmaps();
             sh_.thumbs.reset_gpu();
             sh_.previews.reset_gpu();
             if (history_win_) history_win_->reset_gpu();
@@ -529,6 +531,29 @@ private:
                 const uint32_t cap_h = job.raster ? job.raster->h : 0u;
                 const bool need_memory_png = (job.image_format == ImageFormat::Png) && job.auto_copy_clipboard;
 
+                // When HistoryWindow is open for a >2048 px capture (e.g. 4K), generate its <= 2048 px preview
+                // here on the worker thread before WIC encoding so the UI thread never stalls on a 9 MiB downsample.
+                if (job.need_preview_downsample && job.raster && cap_w > 0u && cap_h > 0u &&
+                    job.raster->pixels.size() >= static_cast<size_t>(cap_w) * cap_h * 4u) {
+                    const auto [pw, ph] = fit_scaled_size(cap_w, cap_h, HistoryWindow::PENDING_PREVIEW_MAX_SIDE);
+                    std::shared_ptr<const Raster> preview;
+                    if (pw > 0u && ph > 0u && (pw != cap_w || ph != cap_h)) {
+                        const size_t byte_size = static_cast<size_t>(pw) * ph * 4u;
+                        auto built = std::make_shared<Raster>();
+                        built->w = pw;
+                        built->h = ph;
+                        built->pixels = sh_.capture_pool
+                            ? sh_.capture_pool->acquire(byte_size)
+                            : ui::ByteBuffer(byte_size);
+                        downsample_bgra_nearest(job.raster->pixels.data(), cap_w, cap_h,
+                                                built->pixels.data(), pw, ph);
+                        preview = std::move(built);
+                    }
+                    sh_.call([this, job_id = job.job_id, preview = std::move(preview)] {
+                        on_pending_preview_ready(job_id, preview);
+                    });
+                }
+
                 uint64_t byte_size = 0;
                 bool ok = false;
                 if (need_memory_png) {
@@ -632,6 +657,16 @@ private:
         if (disk_thread_.joinable()) disk_thread_.join();
     }
 
+    void on_pending_preview_ready(uint64_t job_id, std::shared_ptr<const Raster> preview) {
+        PendingCapture* pending = sh_.find_pending_by_job_id(job_id);
+        if (!pending) return;
+        pending->preview_in_flight = false;
+        if (history_win_ && history_win_->visible()) {
+            pending->preview_raster = std::move(preview);
+            history_win_->on_pending_preview_ready(job_id);
+        }
+    }
+
     void on_screenshot_saved(uint64_t job_id, const std::wstring& path, int64_t entry_id, bool saved) {
         std::erase_if(sh_.pending_captures, [job_id](const PendingCapture& p) noexcept {
             return p.job_id == job_id;
@@ -674,6 +709,10 @@ private:
         }
 
         const bool auto_copy = sh_.settings.auto_copy_clipboard;
+        const bool history_open = history_win_ && history_win_->visible();
+        const bool need_preview_downsample = history_open &&
+                                             (cap_w > HistoryWindow::PENDING_PREVIEW_MAX_SIDE ||
+                                              cap_h > HistoryWindow::PENDING_PREVIEW_MAX_SIDE);
 
         // 1. Start in-memory encoding + disk write + SQLite insert in parallel on background workers.
         EncodeJob job{
@@ -686,6 +725,7 @@ private:
             .image_format = fmt,
             .image_quality = sh_.settings.image_quality,
             .auto_copy_clipboard = auto_copy,
+            .need_preview_downsample = need_preview_downsample,
             .window_info = win_info,
         };
         {
@@ -709,9 +749,10 @@ private:
         pending.entry.process_name = std::move(win_info.process_name);
         pending.entry.format = std::string{image_format_label_utf8(fmt)};
         pending.raster = shared_raster;
+        pending.preview_in_flight = need_preview_downsample;
         pending.state = state;
         sh_.pending_captures.push_back(std::move(pending));
-        if (history_win_ && history_win_->visible()) {
+        if (history_open) {
             history_win_->on_pending_capture_added();
         }
 

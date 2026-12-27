@@ -131,6 +131,11 @@ struct PendingCapture {
     uint64_t job_id = 0;
     CaptureEntry entry; // Uses negative id (`-static_cast<int64_t>(job_id)`) until persisted in SQLite.
     std::shared_ptr<const Raster> raster;
+    std::shared_ptr<const Raster> preview_raster; // Optional <= 2048 px raster built off the UI thread.
+    std::shared_ptr<const Raster> thumb_raster;   // Optional <= ~512 px raster shared between Toast & History.
+    wil::com_ptr<ID2D1Bitmap1> toast_bmp;         // Device-bound D2D bitmap shared across windows on sh_.gfx.
+    uint64_t toast_bmp_epoch = 0;
+    bool preview_in_flight = false;
     std::shared_ptr<CapturePipelineState> state;
 };
 
@@ -268,6 +273,29 @@ struct Shared {
             if (p.entry.id == id) return &p;
         }
         return nullptr;
+    }
+
+    [[nodiscard]] PendingCapture* find_pending_by_entry_id(int64_t id) noexcept {
+        if (id >= 0) return nullptr;
+        for (auto& p : pending_captures) {
+            if (p.entry.id == id) return &p;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] PendingCapture* find_pending_by_job_id(uint64_t job_id) noexcept {
+        if (job_id == 0) return nullptr;
+        for (auto& p : pending_captures) {
+            if (p.job_id == job_id) return &p;
+        }
+        return nullptr;
+    }
+
+    void clear_pending_gpu_bitmaps() noexcept {
+        for (auto& p : pending_captures) {
+            p.toast_bmp.reset();
+            p.toast_bmp_epoch = 0;
+        }
     }
 
     UpdateState update_state;

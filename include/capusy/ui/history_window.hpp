@@ -28,6 +28,8 @@ namespace capusy::ui {
 /// - OLE async drag-and-drop OUT of the window (from either list or preview), matching usyseek
 class HistoryWindow {
 public:
+    static constexpr uint32_t PENDING_PREVIEW_MAX_SIDE = 2048u;
+
     explicit HistoryWindow(Shared& sh) : sh_{sh} {}
     HistoryWindow(const HistoryWindow&) = delete;
     HistoryWindow& operator=(const HistoryWindow&) = delete;
@@ -166,6 +168,9 @@ public:
 
         sh_.previews.clear();
         sh_.thumbs.clear();
+        for (auto& p : sh_.pending_captures) {
+            p.preview_raster.reset();
+        }
         saved_focus_id_ = (focused_row_ && focused_row_->entry.id > 0) ? focused_row_->entry.id : 0;
         decltype(pending_bmps_){}.swap(pending_bmps_);
         thumb_scratch_.reset();
@@ -235,6 +240,18 @@ public:
         if (!visible()) return;
         reload_entries(false);
         if (!pending_rows_.empty()) start_anim();
+    }
+
+    void on_pending_preview_ready(uint64_t job_id) {
+        if (!window_can_render_live(visible(), minimized_) || !target_.ready()) return;
+        const int64_t pending_id = -static_cast<int64_t>(job_id);
+        if (focused_row_ && focused_row_->entry.id == pending_id) {
+            if (preview_rect_.right > preview_rect_.left && preview_rect_.bottom > preview_rect_.top) {
+                invalidate_rect(preview_rect_);
+            } else {
+                invalidate();
+            }
+        }
     }
 
     void on_capture_saved(uint64_t job_id, int64_t saved_entry_id) {
@@ -570,18 +587,31 @@ private:
                 pooled_scratch = sh_.capture_pool->acquire(byte_size);
                 scratch = &pooled_scratch;
             }
-            for (uint32_t yy = 0; yy < sh_px; ++yy) {
-                const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * r.h) / sh_px);
-                const auto* srow = reinterpret_cast<const uint32_t*>(r.pixels.data() + (static_cast<size_t>(sy) * r.w * 4u));
-                auto* drow = reinterpret_cast<uint32_t*>(scratch->data() + (static_cast<size_t>(yy) * sw * 4u));
-                for (uint32_t xx = 0; xx < sw; ++xx) {
-                    const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * r.w) / sw);
-                    drow[xx] = srow[sx];
-                }
-            }
+            downsample_bgra_nearest(r.pixels.data(), r.w, r.h, scratch->data(), sw, sh_px);
             (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch->data(), sw * 4u, &props, &bmp);
         }
         return bmp;
+    }
+
+    [[nodiscard]] static const Raster& pick_pending_source_raster(
+        const PendingCapture& p, uint32_t target_w, uint32_t target_h) noexcept {
+        const std::array<const Raster*, 3> rasters = {
+            p.raster.get(),
+            p.preview_raster.get(),
+            p.thumb_raster.get(),
+        };
+        const std::array<RasterDimensions, 3> dims = {{
+            {.w = p.raster ? p.raster->w : 0u, .h = p.raster ? p.raster->h : 0u},
+            {.w = p.preview_raster ? p.preview_raster->w : 0u, .h = p.preview_raster ? p.preview_raster->h : 0u},
+            {.w = p.thumb_raster ? p.thumb_raster->w : 0u, .h = p.thumb_raster ? p.thumb_raster->h : 0u},
+        },};
+        const size_t idx = select_best_downsample_source_index(dims, target_w, target_h);
+        if (rasters[idx] &&
+            rasters[idx]->w > 0u && rasters[idx]->h > 0u &&
+            rasters[idx]->pixels.size() >= static_cast<size_t>(rasters[idx]->w) * rasters[idx]->h * 4u) {
+            return *rasters[idx];
+        }
+        return *p.raster;
     }
 
     [[nodiscard]] ID2D1Bitmap1* pending_bitmap_for(int64_t pending_id, bool full_preview) {
@@ -595,32 +625,62 @@ private:
                 if (it->second.thumb) return it->second.thumb.get();
             }
         }
-        const PendingCapture* p = sh_.find_pending_by_entry_id(pending_id);
+        PendingCapture* p = sh_.find_pending_by_entry_id(pending_id);
         if (!p || !p->raster || p->raster->w == 0 || p->raster->h == 0) return nullptr;
         const Raster& r = *p->raster;
         if (r.pixels.size() < static_cast<size_t>(r.w) * r.h * 4u) return nullptr;
 
         const uint32_t thumb_max = std::max<uint32_t>(160u, static_cast<uint32_t>(std::lround(112.0f * target_.scale())));
-        constexpr uint32_t PREVIEW_MAX_SIDE = 2048u;
-        if (full_preview && existing_thumb && r.w <= thumb_max && r.h <= thumb_max) {
+        if (full_preview) {
+            if (existing_thumb && r.w <= thumb_max && r.h <= thumb_max) {
+                PendingBitmaps& slot = pending_bmps_[pending_id];
+                slot.preview = existing_thumb;
+                slot.preview_px = PENDING_PREVIEW_MAX_SIDE;
+                return existing_thumb.get();
+            }
+            if (r.w > PENDING_PREVIEW_MAX_SIDE || r.h > PENDING_PREVIEW_MAX_SIDE) {
+                if (p->preview_raster &&
+                    p->preview_raster->w > 0u && p->preview_raster->h > 0u &&
+                    p->preview_raster->pixels.size() >= static_cast<size_t>(p->preview_raster->w) * p->preview_raster->h * 4u) {
+                    // Worker already downsampled off the UI thread; upload directly and recycle its pooled buffer.
+                    wil::com_ptr<ID2D1Bitmap1> bmp = build_pending_bitmap(*p->preview_raster, PENDING_PREVIEW_MAX_SIDE);
+                    p->preview_raster.reset();
+                    if (!bmp) return nullptr;
+                    ID2D1Bitmap1* raw = bmp.get();
+                    PendingBitmaps& slot = pending_bmps_[pending_id];
+                    slot.preview = std::move(bmp);
+                    slot.preview_px = PENDING_PREVIEW_MAX_SIDE;
+                    return raw;
+                }
+                if (p->preview_in_flight) {
+                    // Display the already-uploaded Toast or sidebar bitmap immediately while the worker
+                    // finishes the <= 2048 px downsample off the UI thread.
+                    if (p->toast_bmp && p->toast_bmp_epoch == sh_.gfx.epoch()) {
+                        return p->toast_bmp.get();
+                    }
+                    if (existing_thumb) return existing_thumb.get();
+                    return pending_bitmap_for(pending_id, false);
+                }
+            }
+            const auto [pw, ph] = fit_scaled_size(r.w, r.h, PENDING_PREVIEW_MAX_SIDE);
+            const Raster& src = pick_pending_source_raster(*p, pw, ph);
+            wil::com_ptr<ID2D1Bitmap1> bmp = build_pending_bitmap(src, PENDING_PREVIEW_MAX_SIDE);
+            if (!bmp) return nullptr;
+            ID2D1Bitmap1* raw = bmp.get();
             PendingBitmaps& slot = pending_bmps_[pending_id];
-            slot.preview = existing_thumb;
-            slot.preview_px = PREVIEW_MAX_SIDE;
-            return existing_thumb.get();
+            slot.preview = std::move(bmp);
+            slot.preview_px = PENDING_PREVIEW_MAX_SIDE;
+            return raw;
         }
 
-        const uint32_t max_side = full_preview ? PREVIEW_MAX_SIDE : thumb_max;
-        wil::com_ptr<ID2D1Bitmap1> bmp = build_pending_bitmap(r, max_side);
+        const auto [tw, th] = fit_scaled_size(r.w, r.h, thumb_max);
+        const Raster& src = pick_pending_source_raster(*p, tw, th);
+        wil::com_ptr<ID2D1Bitmap1> bmp = build_pending_bitmap(src, thumb_max);
         if (!bmp) return nullptr;
         ID2D1Bitmap1* raw = bmp.get();
         PendingBitmaps& slot = pending_bmps_[pending_id];
-        if (full_preview) {
-            slot.preview = std::move(bmp);
-            slot.preview_px = PREVIEW_MAX_SIDE;
-        } else {
-            slot.thumb = std::move(bmp);
-            slot.thumb_px = thumb_max;
-        }
+        slot.thumb = std::move(bmp);
+        slot.thumb_px = thumb_max;
         return raw;
     }
 

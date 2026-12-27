@@ -2451,6 +2451,8 @@ private:
                         std::wstring status = ulp::str::concat_strings(L"Importing ", filename, L"…");
                         if (total > 0) {
                             append_to(status, L" (", format_count(done).view(), L" / ", format_count(total).view(), L")");
+                        } else if (done > 0) {
+                            append_to(status, L" (", format_count(done).view(), L")");
                         }
                         report_sharex_progress(done, total, status);
                     },

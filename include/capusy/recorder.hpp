@@ -871,20 +871,30 @@ private:
         }
 
         // Wait for the initial WGC frame from each intersecting monitor before starting clocks & audio so frame 0 isn't black.
-        surface.wait_initial_frames(stop_requested_, 600u);
+        // On single-monitor full-coverage recordings that support direct WGC capture, defer the GPU copy so
+        // `src_tex_` (~33 MiB VRAM at 4K) stays unallocated unless a fallback path actually needs it.
+        const bool can_defer_initial = surface.single_monitor_full_cover() &&
+                                       (using_dxgi_nv12 || using_cpu_nv12 || (w == src_w && h == src_h));
+        surface.wait_initial_frames(stop_requested_, 600u, can_defer_initial);
 
-        // Capture the thumbnail and pre-prime the double-buffered CPU staging slot BEFORE starting WASAPI
-        // streams and recording `t0` so frame 0 never stalls the pacing loop.
-        bool first_frame_attempted = false;
+        // Pre-prime the double-buffered CPU staging slot BEFORE starting WASAPI streams and recording `t0`
+        // so frame 0 never stalls the pacing loop. Thumbnail capture happens from frame 0's already-converted
+        // NV12/BGRA output without spinning up a throwaway VideoProcessor before `t0`.
         if (!stop_requested_.load(std::memory_order_acquire)) {
-            if ((using_dxgi_nv12 || using_cpu_nv12) && surface.has_any_frame()) {
-                res.first_frame = surface.copy_first_frame();
-                first_frame_attempted = true;
-            }
             if (using_cpu_nv12) {
-                (void)surface.prime_cpu_nv12();
+                if (can_defer_initial) {
+                    bool init_dirty = true;
+                    (void)surface.update_and_prime_cpu_nv12(init_dirty, true);
+                } else {
+                    (void)surface.prime_cpu_nv12();
+                }
             } else if (!using_dxgi_nv12) {
-                (void)surface.prime_cpu_bgra();
+                if (can_defer_initial) {
+                    bool init_dirty = true;
+                    (void)surface.update_and_prime_cpu_bgra(init_dirty, true);
+                } else {
+                    (void)surface.prime_cpu_bgra();
+                }
             }
         }
 
@@ -999,17 +1009,22 @@ private:
         // Dedicated video writer thread with a small bounded queue so synchronous IMFSinkWriter::WriteSample
         // stalls or writer_mx contention with the audio thread never block high-FPS capture pacing.
         constexpr size_t MAX_VIDEO_QUEUE = 8u;
+        struct QueuedVideoSample {
+            wil::com_ptr<IMFSample> sample;
+            bool shared_static = false;
+        };
         std::mutex video_q_mx;
         std::condition_variable video_q_cv;
-        std::deque<wil::com_ptr<IMFSample>> video_q;
+        std::deque<QueuedVideoSample> video_q;
         bool video_q_done = false;
         std::atomic<uint64_t> frames_written{0};
+        std::atomic<bool> dxgi_shared_static_ok{true};
 
         std::jthread video_writer_thread([&] {
             (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             const ulp::win::COMWrapper<false> writer_com{static_cast<DWORD>(COINIT_MULTITHREADED)};
             for (;;) {
-                wil::com_ptr<IMFSample> sample;
+                QueuedVideoSample item;
                 {
                     std::unique_lock lk{video_q_mx};
                     video_q_cv.wait(lk, [&] { return video_q_done || !video_q.empty(); });
@@ -1018,41 +1033,72 @@ private:
                         if (video_q_done) break;
                         continue;
                     }
-                    sample = std::move(video_q.front());
+                    item = std::move(video_q.front());
                     video_q.pop_front();
                 }
-                if (!sample) continue;
+                if (!item.sample) continue;
                 HRESULT wr_hr = E_FAIL;
                 {
                     const std::scoped_lock lk{writer_mx};
-                    wr_hr = writer->WriteSample(video_stream_idx, sample.get());
+                    wr_hr = writer->WriteSample(video_stream_idx, item.sample.get());
                 }
                 if (SUCCEEDED(wr_hr)) {
                     frames_written.fetch_add(1, std::memory_order_relaxed);
+                } else if (item.shared_static) {
+                    // If a vendor HW MFT rejects concurrent read-only DXGI surface buffer references across
+                    // distinct IMFSamples, fall back cleanly to CopyResource for subsequent static frames.
+                    dxgi_shared_static_ok.store(false, std::memory_order_release);
                 }
             }
         });
 
         const DWORD frame_bytes = using_cpu_nv12 ? surface.frame_bytes_nv12() : surface.frame_bytes();
 
-        // Reusable pool of IMFSample + IMFMediaBuffer paired with `WgcRegionSurface`'s NV12 slots (DxgiNv12 mode).
-        // Caches `IMF2DBuffer::GetContiguousLength()` once and checks COM refcounts before reuse so in-flight
-        // hardware-encoded surfaces are never overwritten.
-        struct DxgiVideoSampleSlot {
+        // Reusable IMFMediaBuffer slots paired with `WgcRegionSurface`'s NV12 textures, decoupled from a
+        // separate pool of reusable IMFSamples (matching CpuNv12/CpuRgb32). Static frames attach the
+        // existing immutable read-only DXGI surface buffer to a free IMFSample with zero VRAM CopyResource,
+        // while `ds.buf`'s refcount keeps `is_dxgi_slot_externally_free()` false until all in-flight samples finish.
+        struct DxgiVideoBufSlot {
             ID3D11Texture2D* tex_id = nullptr;
-            wil::com_ptr<IMFSample> sample;
             wil::com_ptr<IMFMediaBuffer> buf;
-            ULONG idle_sample_refs = 1;
-            ULONG idle_buf_refs = 2;
+            ULONG idle_buf_refs = 1;
         };
-        std::vector<DxgiVideoSampleSlot> dxgi_sample_slots;
+        constexpr size_t MAX_DXGI_SAMPLE_POOL = 24u;
+        std::vector<DxgiVideoBufSlot> dxgi_buf_slots;
+        std::vector<wil::com_ptr<IMFSample>> dxgi_sample_pool;
+        if (using_dxgi_nv12) {
+            dxgi_sample_pool.reserve(MAX_DXGI_SAMPLE_POOL);
+        }
         DWORD cached_nv12_contig_len = 0;
+        const auto reclaim_idle_dxgi_samples = [&] noexcept {
+            for (const auto& s : dxgi_sample_pool) {
+                if (s && AudioSamplePool::ref_count(s.get()) == 1u) {
+                    (void)s->RemoveAllBuffers();
+                }
+            }
+        };
+        const auto acquire_dxgi_sample = [&] -> wil::com_ptr<IMFSample> {
+            for (const auto& candidate : dxgi_sample_pool) {
+                if (candidate && AudioSamplePool::ref_count(candidate.get()) == 1u) {
+                    (void)candidate->DeleteAllItems();
+                    (void)candidate->RemoveAllBuffers();
+                    return candidate;
+                }
+            }
+            wil::com_ptr<IMFSample> fresh;
+            if (SUCCEEDED(MFCreateSample(&fresh)) && fresh) {
+                if (dxgi_sample_pool.size() < MAX_DXGI_SAMPLE_POOL) {
+                    dxgi_sample_pool.push_back(fresh);
+                }
+                return fresh;
+            }
+            return nullptr;
+        };
         const auto is_dxgi_slot_externally_free = [&](size_t idx) noexcept -> bool {
-            if (idx >= dxgi_sample_slots.size()) return true;
-            const DxgiVideoSampleSlot& s = dxgi_sample_slots[idx];
-            if (!s.sample || !s.buf) return true;
-            return AudioSamplePool::ref_count(s.sample.get()) <= s.idle_sample_refs &&
-                   AudioSamplePool::ref_count(s.buf.get()) <= s.idle_buf_refs;
+            if (idx >= dxgi_buf_slots.size()) return true;
+            const DxgiVideoBufSlot& s = dxgi_buf_slots[idx];
+            if (!s.buf) return true;
+            return AudioSamplePool::ref_count(s.buf.get()) <= s.idle_buf_refs;
         };
 
         // Reusable pools of MF memory buffers + samples for SW/WMV recording: copies directly from the mapped
@@ -1112,6 +1158,7 @@ private:
 
         uint64_t next_slot = 0;
         LONGLONG last_ts_100ns = -1;
+        bool first_frame_snapshot_submitted = false;
         bool surface_dirty = using_dxgi_nv12 ||
                              !(using_cpu_nv12 ? surface.has_pending_cpu_nv12() : surface.has_pending_cpu_bgra());
 
@@ -1129,35 +1176,35 @@ private:
             }
 
             if (queue_full || ts_100ns <= last_ts_100ns) {
-                // Always drain WGC frames even when the encoder queue is full so DWM never stalls
-                // and `src_tex_` preserves the newest desktop state.
-                if (surface.update_from_monitors()) {
+                // Always drain WGC frames even when the encoder queue is full so DWM never stalls,
+                // without lazily allocating `src_tex_` during single-monitor direct recording.
+                if (surface.drain_monitors_discard_if_direct()) {
                     surface_dirty = true;
                 }
             } else {
                 wil::com_ptr<IMFSample> sample;
+                bool sample_shared_static = false;
 
                 if (using_dxgi_nv12) {
-                    if (!first_frame_attempted) {
-                        if (surface.update_from_monitors()) surface_dirty = true;
-                        if (surface_dirty) {
-                            res.first_frame = surface.copy_first_frame();
-                            first_frame_attempted = true;
-                        }
+                    if (surface.has_pending_first_frame_snapshot()) {
+                        res.first_frame = surface.finish_first_frame_nv12_snapshot();
                     }
+                    reclaim_idle_dxgi_samples();
+                    const bool allow_shared_static = dxgi_shared_static_ok.load(std::memory_order_acquire);
                     if (const auto nv12 = surface.update_and_render_nv12_frame(
-                            surface_dirty, first_frame_attempted, is_dxgi_slot_externally_free)) {
-                        if (nv12->slot_idx >= dxgi_sample_slots.size()) {
-                            dxgi_sample_slots.resize(nv12->slot_idx + 1u);
+                            surface_dirty, true, is_dxgi_slot_externally_free, allow_shared_static)) {
+                        if (!first_frame_snapshot_submitted && nv12->tex) {
+                            (void)surface.submit_first_frame_nv12_snapshot(nv12->tex);
+                            first_frame_snapshot_submitted = true;
                         }
-                        DxgiVideoSampleSlot& ds = dxgi_sample_slots[nv12->slot_idx];
-                        if (!ds.sample || !ds.buf || ds.tex_id != nv12->tex) {
+                        if (nv12->slot_idx >= dxgi_buf_slots.size()) {
+                            dxgi_buf_slots.resize(nv12->slot_idx + 1u);
+                        }
+                        DxgiVideoBufSlot& ds = dxgi_buf_slots[nv12->slot_idx];
+                        if (!ds.buf || ds.tex_id != nv12->tex) {
                             ds = {};
                             wil::com_ptr<IMFMediaBuffer> fresh_buf;
-                            wil::com_ptr<IMFSample> fresh_sample;
-                            if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12->tex, 0, FALSE, &fresh_buf)) && fresh_buf &&
-                                SUCCEEDED(MFCreateSample(&fresh_sample)) && fresh_sample &&
-                                SUCCEEDED(fresh_sample->AddBuffer(fresh_buf.get()))) {
+                            if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12->tex, 0, FALSE, &fresh_buf)) && fresh_buf) {
                                 if (cached_nv12_contig_len == 0u) {
                                     DWORD len = surface.frame_bytes_nv12();
                                     if (const auto buf2d = fresh_buf.try_query<IMF2DBuffer>()) {
@@ -1165,24 +1212,22 @@ private:
                                     }
                                     cached_nv12_contig_len = len;
                                 }
+                                (void)fresh_buf->SetCurrentLength(cached_nv12_contig_len);
                                 ds.tex_id = nv12->tex;
                                 ds.buf = std::move(fresh_buf);
-                                ds.sample = std::move(fresh_sample);
-                                ds.idle_sample_refs = AudioSamplePool::ref_count(ds.sample.get());
                                 ds.idle_buf_refs = AudioSamplePool::ref_count(ds.buf.get());
                                 surface.recalibrate_nv12_slot_idle_refs(nv12->slot_idx);
                             }
                         }
-                        if (ds.sample && ds.buf) {
-                            (void)ds.sample->DeleteAllItems();
-                            DWORD buf_count = 0;
-                            if (FAILED(ds.sample->GetBufferCount(&buf_count)) || buf_count == 0u) {
-                                (void)ds.sample->AddBuffer(ds.buf.get());
+                        if (ds.buf) {
+                            if (auto dxgi_sample = acquire_dxgi_sample()) {
+                                if (SUCCEEDED(dxgi_sample->AddBuffer(ds.buf.get()))) {
+                                    dxgi_sample->SetSampleTime(ts_100ns);
+                                    dxgi_sample->SetSampleDuration(frame_dur_100ns);
+                                    sample = std::move(dxgi_sample);
+                                    sample_shared_static = nv12->reused_static && allow_shared_static;
+                                }
                             }
-                            (void)ds.buf->SetCurrentLength(cached_nv12_contig_len);
-                            ds.sample->SetSampleTime(ts_100ns);
-                            ds.sample->SetSampleDuration(frame_dur_100ns);
-                            sample = ds.sample;
                         }
                     }
                 } else {
@@ -1201,7 +1246,11 @@ private:
                                     if (dst_ptr && max_len >= frame_bytes) {
                                         if (using_cpu_nv12) {
                                             read_ok = surface.update_and_readback_cpu_nv12_pipelined(
-                                                surface_dirty, first_frame_attempted, dst_ptr, frame_bytes);
+                                                surface_dirty, true, dst_ptr, frame_bytes);
+                                            if (read_ok && !res.first_frame) {
+                                                res.first_frame = WgcRegionSurface::make_thumbnail_from_nv12(
+                                                    dst_ptr, w, h);
+                                            }
                                         } else {
                                             read_ok = surface.update_and_readback_cpu_bgra_pipelined(
                                                 surface_dirty, true, dst_ptr, w * 4u);
@@ -1222,7 +1271,7 @@ private:
                                     }
                                 }
                             }
-                        } else if (surface.update_from_monitors()) {
+                        } else if (surface.drain_monitors_discard_if_direct()) {
                             surface_dirty = true;
                         }
                     } else if (last_cpu_buf) {
@@ -1230,7 +1279,7 @@ private:
                         // any changed frame to the alternate staging slot (0 ms Map() stall), while emitting
                         // `last_cpu_buf` with the new timestamp.
                         if (using_cpu_nv12) {
-                            (void)surface.update_and_prime_cpu_nv12(surface_dirty, first_frame_attempted);
+                            (void)surface.update_and_prime_cpu_nv12(surface_dirty, true);
                         } else {
                             (void)surface.update_and_prime_cpu_bgra(surface_dirty, true);
                         }
@@ -1243,10 +1292,6 @@ private:
                     } else {
                         // Fallback if pre-priming before `t0` did not succeed: read frame 0 synchronously once.
                         if (surface.update_from_monitors()) surface_dirty = true;
-                        if (using_cpu_nv12 && !first_frame_attempted && surface.has_any_frame()) {
-                            res.first_frame = surface.copy_first_frame();
-                            first_frame_attempted = true;
-                        }
                         if (auto pooled_buf = acquire_cpu_buf()) {
                             BYTE* dst_ptr = nullptr;
                             DWORD max_len = 0;
@@ -1257,6 +1302,10 @@ private:
                                     if (dst_ptr && max_len >= frame_bytes) {
                                         if (using_cpu_nv12) {
                                             read_ok = surface.readback_cpu_nv12_into(dst_ptr, frame_bytes);
+                                            if (read_ok && !res.first_frame) {
+                                                res.first_frame = WgcRegionSurface::make_thumbnail_from_nv12(
+                                                    dst_ptr, w, h);
+                                            }
                                         } else {
                                             read_ok = surface.readback_cpu_bgra_into(dst_ptr, w * 4u);
                                             if (read_ok && !res.first_frame) {
@@ -1284,7 +1333,10 @@ private:
                 if (sample) {
                     {
                         const std::scoped_lock lk{video_q_mx};
-                        video_q.push_back(std::move(sample));
+                        video_q.push_back(QueuedVideoSample{
+                            .sample = std::move(sample),
+                            .shared_static = sample_shared_static,
+                        });
                     }
                     video_q_cv.notify_one();
                     last_ts_100ns = ts_100ns;
@@ -1296,6 +1348,10 @@ private:
             pacer.wait_until(next_deadline, stop_requested_);
         }
 
+        if (!res.first_frame && surface.has_pending_first_frame_snapshot()) {
+            res.first_frame = surface.finish_first_frame_nv12_snapshot();
+        }
+
         {
             const std::scoped_lock lk{video_q_mx};
             video_q_done = true;
@@ -1305,6 +1361,10 @@ private:
         if (audio_thread.joinable()) audio_thread.join();
         video_q.clear();
         last_cpu_buf.reset();
+        for (const auto& s : dxgi_sample_pool) {
+            if (s) (void)s->RemoveAllBuffers();
+        }
+        dxgi_sample_pool.clear();
         for (const auto& s : cpu_sample_pool) {
             if (s) (void)s->RemoveAllBuffers();
         }
@@ -1317,7 +1377,7 @@ private:
 
         const auto release_mf_resources = [&] noexcept {
             writer.reset();
-            dxgi_sample_slots.clear();
+            dxgi_buf_slots.clear();
             cpu_buf_pool.clear();
             dxgi_mgr.reset();
             surface.shutdown();
@@ -1346,6 +1406,107 @@ private:
         }
         return res;
     }
+
+    /// Zero-copy read-only `IWICBitmapSource` adapter directly over a caller-owned 32bpp BGR/BGRA slice.
+    /// Eliminates persistent `IWICBitmap` allocations, per-frame CPU memcpys, and `IWICBitmapClipper` wrappers
+    /// during WIC GIF palette quantization and format conversion.
+    class MemoryBgrBitmapSource final : public IWICBitmapSource {
+    public:
+        MemoryBgrBitmapSource(const uint8_t* data, UINT width, UINT height, UINT stride) noexcept
+            : data_{data}, width_{width}, height_{height}, stride_{stride} {}
+        MemoryBgrBitmapSource(const MemoryBgrBitmapSource&) = delete;
+        MemoryBgrBitmapSource& operator=(const MemoryBgrBitmapSource&) = delete;
+        MemoryBgrBitmapSource(MemoryBgrBitmapSource&&) = delete;
+        MemoryBgrBitmapSource& operator=(MemoryBgrBitmapSource&&) = delete;
+
+        IFACEMETHODIMP QueryInterface(REFIID riid, void** ppv) noexcept override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IWICBitmapSource)) {
+                *ppv = static_cast<IWICBitmapSource*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        IFACEMETHODIMP_(ULONG) AddRef() noexcept override {
+            return refs_.fetch_add(1, std::memory_order_relaxed) + 1u;
+        }
+
+        IFACEMETHODIMP_(ULONG) Release() noexcept override {
+            const ULONG n = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1u;
+            if (n == 0u) delete this;
+            return n;
+        }
+
+        IFACEMETHODIMP GetSize(UINT* puiWidth, UINT* puiHeight) noexcept override {
+            if (!puiWidth || !puiHeight) return E_INVALIDARG;
+            *puiWidth = width_;
+            *puiHeight = height_;
+            return S_OK;
+        }
+
+        IFACEMETHODIMP GetPixelFormat(WICPixelFormatGUID* pPixelFormat) noexcept override {
+            if (!pPixelFormat) return E_INVALIDARG;
+            *pPixelFormat = GUID_WICPixelFormat32bppBGR;
+            return S_OK;
+        }
+
+        IFACEMETHODIMP GetResolution(double* pDpiX, double* pDpiY) noexcept override {
+            if (!pDpiX || !pDpiY) return E_INVALIDARG;
+            *pDpiX = 96.0;
+            *pDpiY = 96.0;
+            return S_OK;
+        }
+
+        IFACEMETHODIMP CopyPalette(IWICPalette*) noexcept override {
+            return WINCODEC_ERR_PALETTEUNAVAILABLE;
+        }
+
+        IFACEMETHODIMP CopyPixels(const WICRect* prc, UINT cbStride, UINT cbBufferSize, BYTE* pbBuffer) noexcept override {
+            if (!pbBuffer || !data_) return E_INVALIDARG;
+            WICRect rc{.X = 0, .Y = 0, .Width = static_cast<INT>(width_), .Height = static_cast<INT>(height_)};
+            if (prc) rc = *prc;
+            if (rc.X < 0 || rc.Y < 0 || rc.Width < 0 || rc.Height < 0 ||
+                std::cmp_greater(rc.X, width_) || std::cmp_greater(rc.Y, height_) ||
+                static_cast<UINT>(rc.Width) > (width_ - static_cast<UINT>(rc.X)) ||
+                static_cast<UINT>(rc.Height) > (height_ - static_cast<UINT>(rc.Y))) {
+                return E_INVALIDARG;
+            }
+            if (rc.Width == 0 || rc.Height == 0) return S_OK;
+            const auto copy_w = static_cast<UINT>(rc.Width);
+            const auto copy_h = static_cast<UINT>(rc.Height);
+            const size_t copy_row_bytes = static_cast<size_t>(copy_w) * 4u;
+            if (cbStride < copy_row_bytes ||
+                static_cast<uint64_t>(cbBufferSize) <
+                    (static_cast<uint64_t>(copy_h - 1u) * cbStride) + copy_row_bytes) {
+                return WINCODEC_ERR_INSUFFICIENTBUFFER;
+            }
+            const uint8_t* src_base = data_ +
+                                      (static_cast<size_t>(rc.Y) * stride_) +
+                                      (static_cast<size_t>(rc.X) * 4u);
+            if (rc.X == 0 && copy_w == width_ && cbStride == stride_) {
+                std::memcpy(pbBuffer, src_base, copy_row_bytes * copy_h);
+            } else {
+                for (UINT y = 0; y < copy_h; ++y) {
+                    std::memcpy(pbBuffer + (static_cast<size_t>(y) * cbStride),
+                                src_base + (static_cast<size_t>(y) * stride_),
+                                copy_row_bytes);
+                }
+            }
+            return S_OK;
+        }
+
+    private:
+        ~MemoryBgrBitmapSource() = default;
+
+        std::atomic<ULONG> refs_{1};
+        const uint8_t* data_ = nullptr;
+        UINT width_ = 0;
+        UINT height_ = 0;
+        UINT stride_ = 0;
+    };
 
     RecordingResult run_gif_worker(RECT region, uint32_t src_w, uint32_t src_h, uint32_t w, uint32_t h,
                                    const fs::path& output_path, const RecordingConfig& cfg) {
@@ -1441,32 +1602,33 @@ private:
         const UINT row_bytes = w * 4u;
         const size_t bgra_frame_bytes = static_cast<size_t>(row_bytes) * static_cast<size_t>(h);
 
-        // Decoupled GIF encoding queue with a small bounded pool of reusable BGRA buffers (freed on exit)
+        // Decoupled GIF encoding queue with a small bounded pool of reusable non-zero-initialized ByteBuffers
         // so heavy WIC median-cut quantization, dithering, LZW compression, and disk I/O never stall capture pacing.
-        constexpr size_t MAX_GIF_POOL = 4u;
+        constexpr size_t MAX_GIF_POOL = 5u;
         constexpr size_t MAX_GIF_QUEUE = 3u;
         struct GifEncodeJob {
-            std::vector<uint8_t> bgra;
+            ui::ByteBuffer bgra;
             uint32_t total_delay_cs = GIF_MIN_FRAME_DELAY_CS;
             bool full_frame = true;
+            bool packed_crop = false;
             std::optional<RectI> dirty_rect;
         };
 
         std::mutex gif_q_mx;
         std::condition_variable gif_q_cv;
         std::deque<GifEncodeJob> gif_q;
-        std::vector<std::vector<uint8_t>> gif_free_bufs;
+        std::vector<ui::ByteBuffer> gif_free_bufs;
         gif_free_bufs.reserve(MAX_GIF_POOL);
         size_t gif_allocated_bufs = 0;
         bool gif_q_done = false;
         std::atomic<uint64_t> frames_written{0};
 
-        const auto acquire_gif_buf = [&] -> std::vector<uint8_t> {
+        const auto acquire_gif_buf = [&] -> ui::ByteBuffer {
             bool should_alloc = false;
             {
                 const std::scoped_lock lk{gif_q_mx};
                 if (!gif_free_bufs.empty()) {
-                    auto buf = std::move(gif_free_bufs.back());
+                    ui::ByteBuffer buf = std::move(gif_free_bufs.back());
                     gif_free_bufs.pop_back();
                     return buf;
                 }
@@ -1476,12 +1638,12 @@ private:
                 }
             }
             if (should_alloc) {
-                return std::vector<uint8_t>(bgra_frame_bytes);
+                return ui::ByteBuffer(bgra_frame_bytes);
             }
             return {};
         };
 
-        const auto recycle_gif_buf = [&](std::vector<uint8_t>&& buf) {
+        const auto recycle_gif_buf = [&](ui::ByteBuffer&& buf) {
             if (buf.empty()) return;
             const std::scoped_lock lk{gif_q_mx};
             gif_free_bufs.push_back(std::move(buf));
@@ -1489,15 +1651,11 @@ private:
 
         std::jthread gif_encoder_thread([&] {
             const ulp::win::COMWrapper<false> enc_com{static_cast<DWORD>(COINIT_MULTITHREADED)};
-            wil::com_ptr<IWICBitmap> enc_src_bmp;
             wil::com_ptr<IWICPalette> reusable_palette;
-            if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, &enc_src_bmp)) ||
-                !enc_src_bmp ||
-                FAILED(wic->CreatePalette(&reusable_palette)) ||
-                !reusable_palette) {
+            if (FAILED(wic->CreatePalette(&reusable_palette)) || !reusable_palette) {
                 return;
             }
-            std::vector<uint8_t> indexed_cache;
+            ui::ByteBuffer indexed_cache;
 
             const auto write_gif_chunk = [&](UINT dx, UINT dy, UINT dw, UINT dh, uint16_t delay_cs,
                                              IWICBitmapSource* source_or_null,
@@ -1563,74 +1721,45 @@ private:
                     gif_q.pop_front();
                 }
 
-                if (job.bgra.size() < bgra_frame_bytes) {
+                // Always recycle `job.bgra` AFTER all zero-copy WIC wrappers over `job.bgra` are destroyed.
+                const auto recycle_guard = wil::scope_exit([&] {
                     recycle_gif_buf(std::move(job.bgra));
+                });
+
+                const bool is_first = (frames_written.load(std::memory_order_relaxed) == 0u);
+                if (is_first && job.packed_crop) {
+                    // Frame 0 failed to write; a partial dirty sub-rect cannot substitute for the initial canvas.
                     continue;
                 }
 
-                const bool is_first = (frames_written.load(std::memory_order_relaxed) == 0u);
-                const RectI crop = select_gif_frame_crop_rect(is_first, job.full_frame, job.dirty_rect, w, h);
+                const RectI crop = (job.packed_crop && job.dirty_rect.has_value())
+                    ? *job.dirty_rect
+                    : select_gif_frame_crop_rect(is_first, job.full_frame, job.dirty_rect, w, h);
                 const auto dx = static_cast<UINT>(crop.left);
                 const auto dy = static_cast<UINT>(crop.top);
                 const auto dw = static_cast<UINT>(crop.right - crop.left);
                 const auto dh = static_cast<UINT>(crop.bottom - crop.top);
-                const bool cropped = (dx > 0u || dy > 0u || dw < w || dh < h);
-                const WICRect crop_rc{
-                    .X = static_cast<INT>(dx),
-                    .Y = static_cast<INT>(dy),
-                    .Width = static_cast<INT>(dw),
-                    .Height = static_cast<INT>(dh),
-                };
+                if (dw == 0u || dh == 0u) continue;
 
-                bool copied = false;
-                {
-                    wil::com_ptr<IWICBitmapLock> lock;
-                    if (SUCCEEDED(enc_src_bmp->Lock(&crop_rc, WICBitmapLockWrite, &lock)) && lock) {
-                        UINT dst_stride = 0;
-                        UINT dst_buf_size = 0;
-                        BYTE* dst_ptr = nullptr;
-                        const size_t copy_row_bytes = static_cast<size_t>(dw) * 4u;
-                        if (SUCCEEDED(lock->GetStride(&dst_stride)) &&
-                            SUCCEEDED(lock->GetDataPointer(&dst_buf_size, &dst_ptr)) &&
-                            dst_ptr &&
-                            dst_stride >= copy_row_bytes &&
-                            static_cast<uint64_t>(dst_buf_size) >=
-                                (static_cast<uint64_t>(dh - 1u) * dst_stride) + copy_row_bytes) {
-                            const uint8_t* src_base = job.bgra.data() +
-                                                      (static_cast<size_t>(dy) * row_bytes) +
-                                                      (static_cast<size_t>(dx) * 4u);
-                            if (!cropped && dst_stride == row_bytes) {
-                                std::memcpy(dst_ptr, src_base, bgra_frame_bytes);
-                            } else {
-                                for (UINT y = 0; y < dh; ++y) {
-                                    std::memcpy(dst_ptr + (static_cast<size_t>(y) * dst_stride),
-                                                src_base + (static_cast<size_t>(y) * row_bytes),
-                                                copy_row_bytes);
-                                }
-                            }
-                            copied = true;
-                        }
-                    }
-                }
-                // Return the BGRA frame buffer to the pool immediately before quantization/LZW runs.
-                recycle_gif_buf(std::move(job.bgra));
-                if (!copied || cancel_requested_.load(std::memory_order_acquire)) continue;
+                const UINT src_stride = job.packed_crop ? (dw * 4u) : row_bytes;
+                const size_t required_bytes = job.packed_crop
+                    ? (static_cast<size_t>(dh) * static_cast<size_t>(src_stride))
+                    : bgra_frame_bytes;
+                if (job.bgra.size() < required_bytes) continue;
 
-                wil::com_ptr<IWICBitmapClipper> clipper;
-                IWICBitmapSource* enc_src = enc_src_bmp.get();
-                if (cropped) {
-                    if (FAILED(wic->CreateBitmapClipper(&clipper)) || !clipper ||
-                        FAILED(clipper->Initialize(enc_src_bmp.get(), &crop_rc))) {
-                        continue;
-                    }
-                    enc_src = clipper.get();
-                }
+                const uint8_t* src_ptr = job.packed_crop
+                    ? job.bgra.data()
+                    : (job.bgra.data() + (static_cast<size_t>(dy) * row_bytes) + (static_cast<size_t>(dx) * 4u));
+
+                wil::com_ptr<MemoryBgrBitmapSource> src_view;
+                src_view.attach(new (std::nothrow) MemoryBgrBitmapSource(src_ptr, dw, dh, src_stride));
+                if (!src_view || cancel_requested_.load(std::memory_order_acquire)) continue;
 
                 // Reuse the single IWICPalette across frames; IWICFormatConverter is single-use in WIC.
                 wil::com_ptr<IWICFormatConverter> conv;
-                if (FAILED(reusable_palette->InitializeFromBitmap(enc_src, cfg.gif_colors, FALSE)) ||
+                if (FAILED(reusable_palette->InitializeFromBitmap(src_view.get(), cfg.gif_colors, FALSE)) ||
                     FAILED(wic->CreateFormatConverter(&conv)) || !conv ||
-                    FAILED(conv->Initialize(enc_src, GUID_WICPixelFormat8bppIndexed, dither,
+                    FAILED(conv->Initialize(src_view.get(), GUID_WICPixelFormat8bppIndexed, dither,
                                             reusable_palette.get(), 0.0, WICBitmapPaletteTypeCustom))) {
                     continue;
                 }
@@ -1642,10 +1771,13 @@ private:
                     // Long static frame (> 5 s): materialize quantized/dithered 8bpp pixels ONCE and emit
                     // every 500 cs chunk from the cached indexed buffer without re-quantizing.
                     const size_t idx_bytes = static_cast<size_t>(dw) * static_cast<size_t>(dh);
-                    indexed_cache.resize(idx_bytes);
+                    indexed_cache.resize_for_overwrite(idx_bytes);
                     if (FAILED(conv->CopyPixels(nullptr, dw, static_cast<UINT>(idx_bytes), indexed_cache.data()))) {
                         continue;
                     }
+                    // Drop WIC wrappers referencing `job.bgra` before chunk writes.
+                    conv.reset();
+                    src_view.reset();
                     while (rem_cs > GIF_MAX_FRAME_DELAY_CS) {
                         if (cancel_requested_.load(std::memory_order_acquire)) break;
                         if (!write_gif_chunk(dx, dy, dw, dh, GIF_MAX_FRAME_DELAY_CS, nullptr, indexed_cache.data())) break;
@@ -1673,9 +1805,23 @@ private:
             if (accum_full_dirty || !accum_src_dirty) {
                 out_full = true;
                 out_rect.reset();
+                return;
+            }
+            const auto mapped = map_dirty_rect_to_output(*accum_src_dirty, src_w, src_h, w, h);
+            if (!mapped) {
+                out_full = true;
+                out_rect.reset();
+                return;
+            }
+            // Apply the exact same crop threshold upfront so GPU/CPU partial staging always matches the encoder.
+            const RectI chosen = select_gif_frame_crop_rect(false, false, mapped, w, h);
+            if (chosen.left == 0 && chosen.top == 0 &&
+                std::cmp_equal(chosen.right, w) && std::cmp_equal(chosen.bottom, h)) {
+                out_full = true;
+                out_rect.reset();
             } else {
-                out_rect = map_dirty_rect_to_output(*accum_src_dirty, src_w, src_h, w, h);
-                out_full = !out_rect.has_value();
+                out_full = false;
+                out_rect = chosen;
             }
         };
 
@@ -1726,6 +1872,7 @@ private:
                             .bgra = std::move(buf),
                             .total_delay_cs = 0u,
                             .full_frame = true,
+                            .packed_crop = false,
                             .dirty_rect = std::nullopt,
                         };
                         has_pending_job = true;
@@ -1748,9 +1895,10 @@ private:
 
                         bool read_full = true;
                         std::optional<RectI> read_dirty;
+                        bool read_packed = false;
                         if (surface.readback_cpu_bgra_pipelined(
                                 surface_dirty, next_full, next_dirty,
-                                next_buf.data(), row_bytes, &read_full, &read_dirty)) {
+                                next_buf.data(), row_bytes, &read_full, &read_dirty, &read_packed)) {
                             if (surface_dirty) {
                                 surface_dirty = false;
                                 accum_full_dirty = false;
@@ -1766,6 +1914,7 @@ private:
                                 .bgra = std::move(next_buf),
                                 .total_delay_cs = 0u,
                                 .full_frame = read_full,
+                                .packed_crop = read_packed,
                                 .dirty_rect = read_dirty,
                             };
                             pending_start = cap_time;
@@ -1807,12 +1956,14 @@ private:
                 if (auto tail_buf = acquire_gif_buf(); !tail_buf.empty()) {
                     bool read_full = true;
                     std::optional<RectI> read_dirty;
+                    bool read_packed = false;
                     if (surface.readback_cpu_bgra_pipelined(
-                            false, true, std::nullopt, tail_buf.data(), row_bytes, &read_full, &read_dirty)) {
+                            false, true, std::nullopt, tail_buf.data(), row_bytes, &read_full, &read_dirty, &read_packed)) {
                         enqueue_gif_job(GifEncodeJob{
                             .bgra = std::move(tail_buf),
                             .total_delay_cs = nominal_delay_cs,
                             .full_frame = read_full,
+                            .packed_crop = read_packed,
                             .dirty_rect = read_dirty,
                         });
                     } else {
@@ -1821,7 +1972,7 @@ private:
                 }
             }
         } else {
-            pending_job.bgra.clear();
+            pending_job.bgra.reset();
         }
 
         {

@@ -542,12 +542,16 @@ public:
     ByteBufferStream(ByteBufferStream&&) = delete;
     ByteBufferStream& operator=(ByteBufferStream&&) = delete;
 
+    [[nodiscard]] bool is_pooled() const noexcept {
+        return buf_.is_pooled();
+    }
+
     [[nodiscard]] ui::ByteBuffer take_bytes(bool compact_slack = true) {
         pos_ = 0;
         if (compact_slack && !buf_.empty() && buf_.capacity() > buf_.size()) {
             const size_t slack = buf_.capacity() - buf_.size();
             if (slack > (256ull << 10u) && slack > (buf_.size() / 8u)) {
-                // Shrink to exact size and recycle the oversized pooled scratch buffer immediately.
+                // Shrink to exact size and release the oversized scratch buffer immediately.
                 buf_.shrink_to_fit();
             }
         }
@@ -596,7 +600,10 @@ public:
         const auto* src = static_cast<const uint8_t*>(pv);
         try {
             if (end_pos > buf_.capacity()) {
-                const size_t grow_step = std::max<size_t>(buf_.capacity() / 2u, 64ull << 10u);
+                // Detach from any pool before growing so discarded intermediate growth buffers
+                // never pollute pool slots meant for full-sized allocations.
+                buf_.detach_pool();
+                const size_t grow_step = std::max<size_t>(buf_.capacity(), 128ull << 10u);
                 const size_t grown = (buf_.capacity() > MAX_BYTES - grow_step)
                     ? MAX_BYTES
                     : std::min<size_t>(MAX_BYTES, std::max<size_t>(end_pos, buf_.capacity() + grow_step));
@@ -639,6 +646,7 @@ public:
         try {
             const size_t old_size = buf_.size();
             if (new_size > buf_.capacity()) {
+                buf_.detach_pool();
                 buf_.reserve(new_size);
             }
             buf_.resize(new_size);
@@ -831,7 +839,11 @@ private:
     switch (format) {
         case ImageFormat::Bmp: est_reserve = raw_bgr_bytes + 128u; break;
         case ImageFormat::Tiff: est_reserve = raw_bgr_bytes + 4096u; break;
-        case ImageFormat::Png: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 12u, 256ull << 10u, 4ull << 20u); break;
+        case ImageFormat::Png: {
+            const size_t min_png = std::min<size_t>(raw_bgr_bytes + 4096u, 512ull << 10u);
+            est_reserve = std::clamp<size_t>(raw_bgr_bytes / 3u, min_png, 16ull << 20u);
+            break;
+        }
         case ImageFormat::Jpeg: est_reserve = std::clamp<size_t>(raw_bgr_bytes / 6u, 64ull << 10u, 8ull << 20u); break;
     }
     wil::com_ptr<detail::ByteBufferStream> mem_stream;
@@ -845,7 +857,7 @@ private:
     }
     stream.reset();
 
-    ui::ByteBuffer out = mem_stream->take_bytes(buffer_pool == nullptr);
+    ui::ByteBuffer out = mem_stream->take_bytes(!mem_stream->is_pooled());
     if (out.empty()) return std::nullopt;
     return out;
 }

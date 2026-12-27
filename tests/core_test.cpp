@@ -1085,6 +1085,89 @@ static void test_sharex_import() {
     CHECK(!import_sharex_history(bad_json_path, store, {}, r_bad_json, &err));
     CHECK(!err.empty());
 
+    // Streaming ShareX JSON: standard JSON array format, nested braces/quotes inside strings,
+    // ASCII whitespace trimming, empty array, malformed JSON, cancellation, and > 64 KiB refill boundary.
+    {
+        const fs::path arr_json = base / L"array_history.json";
+        {
+            std::ofstream jf(arr_json, std::ios::binary);
+            jf << "  [ {\r\n"
+               << "    \"FileName\": \"brace.png\",\r\n"
+               << "    \"FilePath\": \"  C:\\\\ShareX\\\\2025-01\\\\brace.png  \",\r\n"
+               << "    \"DateTime\": \"2025-01-15T12:00:00Z\",\r\n"
+               << "    \"Type\": \"Image\",\r\n"
+               << "    \"Tags\": {\r\n"
+               << "      \"WindowTitle\": \"  fn() { return \\\"ok\\\\\\\"; }  \",\r\n"
+               << "      \"ProcessName\": \"  Editor.exe  \"\r\n"
+               << "    }\r\n"
+               << "  } ]  ";
+        }
+        ShareXImportResult ra{};
+        CHECK(import_sharex_history(arr_json, store, {.only_existing_files = false}, ra, &err));
+        CHECK(ra.format == ShareXHistoryFormat::Json);
+        CHECK(ra.imported == 1 && ra.imported_images == 1);
+        const auto rows_a = store.list_recent(10);
+        CHECK(rows_a.has_value() && !rows_a->empty());
+        CHECK((*rows_a)[0].path == "C:\\ShareX\\2025-01\\brace.png");
+        CHECK((*rows_a)[0].window_title == "fn() { return \"ok\\\"; }");
+        CHECK((*rows_a)[0].process_name == "Editor.exe");
+
+        // Empty JSON array -> valid empty import
+        const fs::path empty_arr_json = base / L"empty_arr.json";
+        {
+            std::ofstream jf(empty_arr_json, std::ios::binary);
+            jf << "\xEF\xBB\xBF  [  ] ";
+        }
+        ShareXImportResult re{};
+        CHECK(import_sharex_history(empty_arr_json, store, {.only_existing_files = false}, re, &err));
+        CHECK(re.imported == 0 && re.total_seen == 0);
+
+        // Truncated JSON array -> must fail gracefully
+        const fs::path trunc_json = base / L"trunc.json";
+        {
+            std::ofstream jf(trunc_json, std::ios::binary);
+            jf << "[{\"FilePath\":\"C:\\\\a.png\",\"Type\":\"Image\"}";
+        }
+        ShareXImportResult rt{};
+        err.clear();
+        CHECK(!import_sharex_history(trunc_json, store, {.only_existing_files = false}, rt, &err));
+        CHECK(!err.empty());
+
+        // Large streaming file (> 128 KiB, > 64 KiB reader refill boundary)
+        const fs::path big_json = base / L"big_stream.json";
+        constexpr int BIG_COUNT = 800;
+        {
+            std::ofstream jf(big_json, std::ios::binary);
+            jf << "\xEF\xBB\xBF";
+            for (int i = 0; i < BIG_COUNT; ++i) {
+                jf << "{\"FileName\":\"shot_" << i << ".png\","
+                   << "\"FilePath\":\"C:\\\\ShareX\\\\stream\\\\shot_" << i << ".png\","
+                   << "\"DateTime\":\"2025-02-01T00:00:00Z\","
+                   << "\"Type\":\"Image\","
+                   << "\"Tags\":{\"WindowTitle\":\"Title {#" << i << "} \\\"test\\\"\",\"ProcessName\":\"App.exe\"}},\r\n";
+            }
+        }
+        ShareXImportResult rbig{};
+        uint64_t progress_calls = 0;
+        uint64_t last_done = 0;
+        CHECK(import_sharex_history(
+            big_json, store, {.only_existing_files = false}, rbig, &err,
+            [&](uint64_t done, uint64_t total) {
+                CHECK(total == 0u);
+                ++progress_calls;
+                last_done = done;
+            }));
+        CHECK(rbig.imported == static_cast<uint64_t>(BIG_COUNT));
+        CHECK(progress_calls >= 3u && last_done == static_cast<uint64_t>(BIG_COUNT));
+
+        // Cancellation via stop_source stops streaming cleanly
+        std::stop_source ss;
+        ss.request_stop();
+        ShareXImportResult rcancel{};
+        CHECK(import_sharex_history(big_json, store, {.only_existing_files = false}, rcancel, &err, {}, ss.get_token()));
+        CHECK(rcancel.cancelled && rcancel.imported == 0u);
+    }
+
     // Non-ShareX SQLite database must fail gracefully
     {
         sqlite3* bdb = nullptr;
@@ -1486,15 +1569,31 @@ static void test_byte_buffer_and_pool() {
         }
         CHECK(pool->cached_count() == 1u && pool->cached_bytes() == 4096u);
 
-        // Small allocation below min_pooled_bytes does not steal the large pooled buffer
+        // Small allocation below min_pooled_bytes does not steal or attach to the pool
         {
             ByteBuffer small_b = pool->acquire(256u);
             CHECK(small_b.size() == 256u);
+            CHECK(!small_b.is_pooled());
             CHECK(pool->cached_count() == 1u);
+            // Growing a sub-threshold buffer above min_pooled_bytes must NOT pollute the pool on growth/destruction
+            small_b.reserve(2048u);
+            small_b.reserve(4096u);
+            CHECK(!small_b.is_pooled());
         }
-        CHECK(pool->cached_count() == 1u);
+        CHECK(pool->cached_count() == 1u && pool->cached_bytes() == 4096u);
 
         pool->trim();
+        CHECK(pool->cached_count() == 0u && pool->cached_bytes() == 0u);
+
+        // Detaching a pooled buffer before reserve() prevents intermediate growth buffers from polluting the pool
+        {
+            ByteBuffer detached = pool->acquire(2048u);
+            CHECK(detached.is_pooled());
+            detached.detach_pool();
+            CHECK(!detached.is_pooled());
+            detached.reserve(4096u);
+            detached.reserve(8192u);
+        }
         CHECK(pool->cached_count() == 0u && pool->cached_bytes() == 0u);
 
         // Buffer outliving the pool frees cleanly without UB
@@ -1635,6 +1734,66 @@ static void test_dead_space_and_bgr_conversion() {
         }
         for (size_t g = static_cast<size_t>(w) * 4u; g < dst.size(); ++g) {
             CHECK(dst[g] == 0xAAu);
+        }
+    }
+
+    // 8. Pending capture downsample source selection & fixed-point nearest-neighbor downsampler
+    {
+        const std::array<RasterDimensions, 3> all_tiers = {{
+            {.w = 3840, .h = 2160}, // full 4K
+            {.w = 2048, .h = 1152}, // preview
+            {.w = 512, .h = 288},   // toast
+        }};
+        // Sidebar thumb (160x90) picks smallest sufficient tier (512x288 toast)
+        CHECK(select_best_downsample_source_index(all_tiers, 160, 90) == 2u);
+        // Toast target (512x288) when toast isn't populated yet picks 2048x1152 preview over 4K
+        const std::array<RasterDimensions, 3> no_toast = {{
+            {.w = 3840, .h = 2160},
+            {.w = 2048, .h = 1152},
+            {.w = 0, .h = 0},
+        }};
+        CHECK(select_best_downsample_source_index(no_toast, 512, 288) == 1u);
+        // Preview target (2048x1152) when only 4K and 512x288 exist picks 4K
+        const std::array<RasterDimensions, 3> no_preview = {{
+            {.w = 3840, .h = 2160},
+            {.w = 0, .h = 0},
+            {.w = 512, .h = 288},
+        }};
+        CHECK(select_best_downsample_source_index(no_preview, 2048, 1152) == 0u);
+
+        // Pixel-exact fixed-point nearest-neighbor downsampling across varied dimensions + sentinel guard
+        struct SizePair { uint32_t sw, sh, dw, dh; };
+        const std::array<SizePair, 5> cases = {{
+            {1, 1, 1, 1},
+            {4, 4, 4, 4},
+            {17, 13, 5, 4},
+            {384, 216, 160, 90},
+            {384, 216, 204, 115},
+        }};
+        for (const auto& c : cases) {
+            std::vector<uint32_t> src(static_cast<size_t>(c.sw) * c.sh);
+            for (uint32_t y = 0; y < c.sh; ++y) {
+                for (uint32_t x = 0; x < c.sw; ++x) {
+                    src[(static_cast<size_t>(y) * c.sw) + x] = 0xFF000000u | (y << 12u) | x;
+                }
+            }
+            std::vector<uint32_t> dst((static_cast<size_t>(c.dw) * c.dh) + 8u, 0xDEADBEEFu);
+            downsample_bgra_nearest(
+                reinterpret_cast<const uint8_t*>(src.data()), c.sw, c.sh,
+                reinterpret_cast<uint8_t*>(dst.data()), c.dw, c.dh);
+            const uint64_t step_x = (static_cast<uint64_t>(c.sw) << 32u) / c.dw;
+            for (uint32_t yy = 0; yy < c.dh; ++yy) {
+                const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * c.sh) / c.dh);
+                for (uint32_t xx = 0; xx < c.dw; ++xx) {
+                    const auto sx = static_cast<uint32_t>((step_x * xx) >> 32u);
+                    CHECK(sx < c.sw && sy < c.sh);
+                    CHECK(dst[(static_cast<size_t>(yy) * c.dw) + xx] ==
+                          src[(static_cast<size_t>(sy) * c.sw) + sx]);
+                }
+            }
+            for (size_t g = static_cast<size_t>(c.dw) * c.dh; g < dst.size(); ++g) {
+                CHECK(dst[g] == 0xDEADBEEFu);
+            }
         }
     }
 }

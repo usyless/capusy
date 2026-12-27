@@ -116,38 +116,76 @@ public:
         // Upload thumbnail bitmap (downscaled if huge so VRAM footprint stays tiny)
         thumb_bmp_.reset();
         if (raster && raster->w > 0 && raster->h > 0 && raster->pixels.size() >= static_cast<size_t>(raster->w) * raster->h * 4u) {
+            PendingCapture* pending = sh_.find_pending_by_job_id(job_id);
+            const auto props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
             const auto max_side = static_cast<uint32_t>(std::max<int>(px_w, px_h));
             if (raster->w <= max_side * 2u && raster->h <= max_side * 2u) {
-                const auto props = D2D1::BitmapProperties1(
-                    D2D1_BITMAP_OPTIONS_NONE,
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
                 (void)target_.dc()->CreateBitmap(D2D1::SizeU(raster->w, raster->h), raster->pixels.data(), raster->w * 4u, &props, &thumb_bmp_);
-            } else {
-                // Fast downsample on CPU using a reusable small scratch buffer (or capture_pool for >= 1 MiB)
-                const auto [sw, sh_px] = fit_scaled_size(raster->w, raster->h, std::max<uint32_t>(max_side, 512u));
-                const size_t byte_size = static_cast<size_t>(sw) * sh_px * 4u;
-                ByteBuffer pooled_scratch;
-                ByteBuffer* scratch = nullptr;
-                if (byte_size < ByteBufferPool::DEFAULT_MIN_POOLED_BYTES || !sh_.capture_pool) {
-                    thumb_scratch_.resize_for_overwrite(byte_size);
-                    scratch = &thumb_scratch_;
-                } else {
-                    pooled_scratch = sh_.capture_pool->acquire(byte_size);
-                    scratch = &pooled_scratch;
+                if (pending && thumb_bmp_) {
+                    pending->toast_bmp = thumb_bmp_;
+                    pending->toast_bmp_epoch = sh_.gfx.epoch();
                 }
-                for (uint32_t yy = 0; yy < sh_px; ++yy) {
-                    const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * raster->h) / sh_px);
-                    const auto* srow = reinterpret_cast<const uint32_t*>(raster->pixels.data() + (static_cast<size_t>(sy) * raster->w * 4u));
-                    auto* drow = reinterpret_cast<uint32_t*>(scratch->data() + (static_cast<size_t>(yy) * sw * 4u));
-                    for (uint32_t xx = 0; xx < sw; ++xx) {
-                        const auto sx = static_cast<uint32_t>((static_cast<uint64_t>(xx) * raster->w) / sw);
-                        drow[xx] = srow[sx];
+            } else {
+                const auto [sw, sh_px] = fit_scaled_size(raster->w, raster->h, std::max<uint32_t>(max_side, 512u));
+                const Raster* src = raster;
+                if (pending) {
+                    const std::array<const Raster*, 3> rasters = {
+                        raster,
+                        pending->preview_raster.get(),
+                        pending->thumb_raster.get(),
+                    };
+                    const std::array<RasterDimensions, 3> dims = {{
+                        {.w = raster->w, .h = raster->h},
+                        {
+                            .w = pending->preview_raster ? pending->preview_raster->w : 0u,
+                            .h = pending->preview_raster ? pending->preview_raster->h : 0u,
+                        },
+                        {
+                            .w = pending->thumb_raster ? pending->thumb_raster->w : 0u,
+                            .h = pending->thumb_raster ? pending->thumb_raster->h : 0u,
+                        },
+                    },};
+                    const size_t chosen = select_best_downsample_source_index(dims, sw, sh_px);
+                    if (rasters[chosen] &&
+                        rasters[chosen]->pixels.size() >= static_cast<size_t>(rasters[chosen]->w) * rasters[chosen]->h * 4u) {
+                        src = rasters[chosen];
                     }
                 }
-                const auto props = D2D1::BitmapProperties1(
-                    D2D1_BITMAP_OPTIONS_NONE,
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-                (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch->data(), sw * 4u, &props, &thumb_bmp_);
+
+                if (src->w == sw && src->h == sh_px) {
+                    (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), src->pixels.data(), sw * 4u, &props, &thumb_bmp_);
+                } else {
+                    const size_t byte_size = static_cast<size_t>(sw) * sh_px * 4u;
+                    if (pending && !pending->thumb_raster && byte_size < ByteBufferPool::DEFAULT_MIN_POOLED_BYTES) {
+                        auto shared_thumb = std::make_shared<Raster>();
+                        shared_thumb->w = sw;
+                        shared_thumb->h = sh_px;
+                        shared_thumb->pixels.resize_for_overwrite(byte_size);
+                        downsample_bgra_nearest(src->pixels.data(), src->w, src->h,
+                                                shared_thumb->pixels.data(), sw, sh_px);
+                        (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), shared_thumb->pixels.data(), sw * 4u, &props, &thumb_bmp_);
+                        pending->thumb_raster = std::move(shared_thumb);
+                    } else {
+                        ByteBuffer pooled_scratch;
+                        ByteBuffer* scratch = nullptr;
+                        if (byte_size < ByteBufferPool::DEFAULT_MIN_POOLED_BYTES || !sh_.capture_pool) {
+                            thumb_scratch_.resize_for_overwrite(byte_size);
+                            scratch = &thumb_scratch_;
+                        } else {
+                            pooled_scratch = sh_.capture_pool->acquire(byte_size);
+                            scratch = &pooled_scratch;
+                        }
+                        downsample_bgra_nearest(src->pixels.data(), src->w, src->h,
+                                                scratch->data(), sw, sh_px);
+                        (void)target_.dc()->CreateBitmap(D2D1::SizeU(sw, sh_px), scratch->data(), sw * 4u, &props, &thumb_bmp_);
+                    }
+                }
+                if (pending && thumb_bmp_) {
+                    pending->toast_bmp = thumb_bmp_;
+                    pending->toast_bmp_epoch = sh_.gfx.epoch();
+                }
             }
         }
 

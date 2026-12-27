@@ -539,6 +539,73 @@ inline bool flush_import_batch(HistoryStore& store, std::vector<CaptureEntry>& b
     return true;
 }
 
+inline void trim_ascii_in_place(std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && is_ascii_space(s[start])) ++start;
+    size_t end = s.size();
+    while (end > start && is_ascii_space(s[end - 1u])) --end;
+    if (start == 0u && end == s.size()) return;
+    if (start >= end) {
+        s.clear();
+        return;
+    }
+    if (start > 0u) {
+        std::memmove(s.data(), s.data() + start, end - start);
+    }
+    s.resize(end - start);
+}
+
+inline void build_entry_from_owned(std::string&& file_path, std::string_view datetime_str, std::string_view type_str,
+                                   std::string&& window_title, std::string&& process_name,
+                                   const ShareXImportOptions& opts,
+                                   ShareXImportResult& result, std::vector<CaptureEntry>& batch) {
+    ++result.total_seen;
+    trim_ascii_in_place(file_path);
+    if (file_path.empty()) {
+        ++result.non_media_skipped;
+        return;
+    }
+
+    const auto media = classify_sharex_media(file_path, type_str);
+    if (!media) {
+        ++result.non_media_skipped;
+        return;
+    }
+
+    uint64_t size_bytes = 0;
+    int64_t fallback_ts = 0;
+    if (opts.only_existing_files) {
+        const FileProbe probe = probe_local_file(file_path);
+        if (!probe.exists) {
+            ++result.missing_skipped;
+            return;
+        }
+        size_bytes = probe.size_bytes;
+        fallback_ts = probe.modified_unix;
+    }
+
+    int64_t created_at = 0;
+    if (const auto parsed = parse_sharex_datetime_unix(datetime_str)) {
+        created_at = *parsed;
+    } else if (fallback_ts > 0) {
+        created_at = fallback_ts;
+    }
+
+    trim_ascii_in_place(window_title);
+    trim_ascii_in_place(process_name);
+
+    CaptureEntry entry;
+    entry.path = std::move(file_path);
+    entry.kind = media->kind;
+    entry.mode = media->mode;
+    entry.created_at = created_at;
+    entry.size_bytes = size_bytes;
+    if (!window_title.empty()) entry.window_title = std::move(window_title);
+    if (!process_name.empty()) entry.process_name = std::move(process_name);
+    entry.format.assign(media->format.view());
+    batch.push_back(std::move(entry));
+}
+
 inline void build_entry_from_raw(std::string_view file_path, std::string_view datetime_str, std::string_view type_str,
                                  std::string_view window_title, std::string_view process_name,
                                  const ShareXImportOptions& opts,
@@ -741,6 +808,79 @@ inline bool import_sharex_sqlite(
     return true;
 }
 
+/// Buffered 64 KiB byte reader for streaming large legacy ShareX `History.json` files object-by-object
+/// without loading the entire file or materializing a full parsed AST in memory.
+class StreamingJsonFileReader {
+public:
+    explicit StreamingJsonFileReader(std::ifstream& in) noexcept : in_{in} {}
+
+    [[nodiscard]] bool peek(char& out) {
+        if (pos_ >= len_ && !refill()) return false;
+        out = buf_[pos_];
+        return true;
+    }
+
+    [[nodiscard]] bool get(char& out) {
+        if (pos_ >= len_ && !refill()) return false;
+        out = buf_[pos_++];
+        return true;
+    }
+
+    void skip_utf8_bom() {
+        if (pos_ >= len_ && !refill()) return;
+        if (len_ - pos_ < 3u) {
+            // Preserve remaining 1-2 bytes at front and top up so a split BOM is handled cleanly.
+            const size_t rem = len_ - pos_;
+            if (rem > 0u && pos_ > 0u) std::memmove(buf_.data(), buf_.data() + pos_, rem);
+            pos_ = 0;
+            len_ = rem;
+            if (in_) {
+                in_.read(buf_.data() + len_, static_cast<std::streamsize>(buf_.size() - len_));
+                len_ += static_cast<size_t>(in_.gcount());
+            }
+        }
+        if (len_ - pos_ >= 3u &&
+            static_cast<uint8_t>(buf_[pos_]) == 0xEFu &&
+            static_cast<uint8_t>(buf_[pos_ + 1u]) == 0xBBu &&
+            static_cast<uint8_t>(buf_[pos_ + 2u]) == 0xBFu) {
+            pos_ += 3u;
+        }
+    }
+
+    void skip_ws_and_nul() {
+        char c = '\0';
+        while (peek(c) && (is_ascii_space(c) || c == '\0')) {
+            ++pos_;
+        }
+    }
+
+    [[nodiscard]] bool eof() {
+        char c = '\0';
+        return !peek(c);
+    }
+
+    [[nodiscard]] bool read_error() const noexcept { return read_err_; }
+
+private:
+    bool refill() {
+        pos_ = 0;
+        len_ = 0;
+        if (!in_) return false;
+        in_.read(buf_.data(), static_cast<std::streamsize>(buf_.size()));
+        len_ = static_cast<size_t>(in_.gcount());
+        if (len_ == 0u && in_.bad()) {
+            read_err_ = true;
+        }
+        return len_ > 0u;
+    }
+
+    std::ifstream& in_;
+    std::array<char, 65536> buf_{};
+    size_t pos_ = 0;
+    size_t len_ = 0;
+    bool read_err_ = false;
+};
+
 inline bool import_sharex_json(
     const std::filesystem::path& file_path,
     HistoryStore& store,
@@ -750,76 +890,218 @@ inline bool import_sharex_json(
     const std::stop_token& stop,
     std::string* error) {
 
-    std::string raw;
-    if (!read_file_bytes(file_path, raw, error)) return false;
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in) {
+        if (error) *error = "Could not open ShareX history file.";
+        return false;
+    }
     if (stop.stop_requested()) {
         result.cancelled = true;
         return true;
     }
 
-    normalize_sharex_json_array_in_place(raw);
+    StreamingJsonFileReader reader{in};
+    reader.skip_utf8_bom();
+    reader.skip_ws_and_nul();
 
-    std::vector<ShareXHistoryItemJson> items;
-    glz::context glz_ctx{};
-    constexpr auto glz_opts = glz::opts{.error_on_unknown_keys = false};
-    if (const auto parse_err = glz::read<glz_opts>(items, raw, glz_ctx)) {
+    if (reader.read_error()) {
+        if (error) *error = "Failed to read ShareX history file.";
+        return false;
+    }
+    if (reader.eof()) {
+        if (on_progress) on_progress(0, 0);
+        return true;
+    }
+
+    bool is_array = false;
+    char first = '\0';
+    (void)reader.peek(first);
+    if (first == '[') {
+        is_array = true;
+        (void)reader.get(first);
+        reader.skip_ws_and_nul();
+        char next = '\0';
+        if (!reader.peek(next)) {
+            if (error) *error = "Failed to parse ShareX JSON history file.";
+            return false;
+        }
+        if (next == ']') {
+            (void)reader.get(next);
+            reader.skip_ws_and_nul();
+            if (!reader.eof()) {
+                if (error) *error = "Failed to parse ShareX JSON history file.";
+                return false;
+            }
+            if (on_progress) on_progress(0, 0);
+            return true;
+        }
+    } else if (first == ',') {
+        // Legacy file with only stray commas/whitespace -> empty history.
+        char c = '\0';
+        while (reader.peek(c) && (c == ',' || is_ascii_space(c) || c == '\0')) {
+            (void)reader.get(c);
+        }
+        if (reader.eof()) {
+            if (on_progress) on_progress(0, 0);
+            return true;
+        }
         if (error) *error = "Failed to parse ShareX JSON history file.";
         return false;
     }
-    raw.clear();
-    raw.shrink_to_fit();
 
-    // Guard against accidentally selecting a non-history ShareX JSON config (e.g. ApplicationConfig.json).
-    if (!items.empty()) {
-        bool looks_like_history = false;
-        for (const auto& item : items) {
-            if (item.FilePath.has_value() || item.FileName.has_value() || item.DateTime.has_value()) {
-                looks_like_history = true;
-                break;
-            }
-        }
-        if (!looks_like_history) {
-            if (error) *error = "This JSON file does not appear to be a ShareX history file.";
-            return false;
-        }
-    }
-
-    const uint64_t total = items.size();
-    if (on_progress) on_progress(0, total);
+    if (on_progress) on_progress(0, 0);
 
     constexpr size_t kBatchSize = 2000;
+    constexpr size_t kMaxSingleObjectBytes = 16ull << 20u;
     std::vector<CaptureEntry> batch;
-    batch.reserve(std::min<size_t>(items.size(), kBatchSize));
+    batch.reserve(kBatchSize);
+    std::string obj_buf;
+    obj_buf.reserve(1024u);
+    glz::context glz_ctx{};
+    constexpr auto glz_opts = glz::opts{.error_on_unknown_keys = false};
 
+    bool looks_like_history = false;
     uint64_t processed = 0;
-    for (const auto& item : items) {
+
+    for (;;) {
         if (stop.stop_requested()) {
             result.cancelled = true;
             break;
         }
-        const std::string_view fp = item.FilePath ? std::string_view{*item.FilePath} : std::string_view{};
-        const std::string_view dt = item.DateTime ? std::string_view{*item.DateTime} : std::string_view{};
-        const std::string_view typ = item.Type ? std::string_view{*item.Type} : std::string_view{};
-        std::string_view title;
-        std::string_view proc;
-        if (item.Tags) {
-            if (item.Tags->WindowTitle) title = trim_ascii(*item.Tags->WindowTitle);
-            if (item.Tags->ProcessName) proc = trim_ascii(*item.Tags->ProcessName);
+
+        reader.skip_ws_and_nul();
+        char lead = '\0';
+        if (!reader.peek(lead) || lead != '{') {
+            if (error) *error = "Failed to parse ShareX JSON history file.";
+            return false;
         }
 
-        build_entry_from_raw(fp, dt, typ, title, proc, opts, result, batch);
+        // Extract one complete top-level `{ ... }` JSON object into the reusable `obj_buf`.
+        obj_buf.clear();
+        int depth = 0;
+        bool in_string = false;
+        bool escaped = false;
+        char c = '\0';
+        while (reader.get(c)) {
+            if (obj_buf.size() >= kMaxSingleObjectBytes) {
+                if (error) *error = "Failed to parse ShareX JSON history file.";
+                return false;
+            }
+            obj_buf.push_back(c);
+            if (in_string) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    in_string = false;
+                }
+            } else {
+                if (c == '"') {
+                    in_string = true;
+                } else if (c == '{') {
+                    ++depth;
+                } else if (c == '}') {
+                    --depth;
+                    if (depth == 0) break;
+                }
+            }
+        }
+        if (reader.read_error()) {
+            if (error) *error = "Failed to read ShareX history file.";
+            return false;
+        }
+        if (depth != 0 || in_string) {
+            if (error) *error = "Failed to parse ShareX JSON history file.";
+            return false;
+        }
+
+        ShareXHistoryItemJson item{};
+        if (const auto parse_err = glz::read<glz_opts>(item, obj_buf, glz_ctx)) {
+            if (error) *error = "Failed to parse ShareX JSON history file.";
+            return false;
+        }
+
+        if (!looks_like_history &&
+            (item.FilePath.has_value() || item.FileName.has_value() || item.DateTime.has_value())) {
+            looks_like_history = true;
+        }
+
+        std::string fp = item.FilePath ? std::move(*item.FilePath) : std::string{};
+        const std::string_view dt = item.DateTime ? std::string_view{*item.DateTime} : std::string_view{};
+        const std::string_view typ = item.Type ? std::string_view{*item.Type} : std::string_view{};
+        std::string title;
+        std::string proc;
+        if (item.Tags) {
+            if (item.Tags->WindowTitle) title = std::move(*item.Tags->WindowTitle);
+            if (item.Tags->ProcessName) proc = std::move(*item.Tags->ProcessName);
+        }
+
+        build_entry_from_owned(std::move(fp), dt, typ, std::move(title), std::move(proc), opts, result, batch);
         ++processed;
 
         if (batch.size() >= kBatchSize && !flush_import_batch(store, batch, result, error)) {
             return false;
         }
-        if (on_progress && (processed % 250u == 0u || processed == total)) {
-            on_progress(processed, total);
+        if (on_progress && (processed % 250u == 0u)) {
+            on_progress(processed, 0);
         }
+
+        reader.skip_ws_and_nul();
+        char sep = '\0';
+        if (!reader.peek(sep)) {
+            if (is_array) {
+                if (error) *error = "Failed to parse ShareX JSON history file.";
+                return false;
+            }
+            break;
+        }
+        if (is_array) {
+            if (sep == ',') {
+                (void)reader.get(sep);
+                continue;
+            }
+            if (sep == ']') {
+                (void)reader.get(sep);
+                reader.skip_ws_and_nul();
+                if (!reader.eof()) {
+                    if (error) *error = "Failed to parse ShareX JSON history file.";
+                    return false;
+                }
+                break;
+            }
+            if (error) *error = "Failed to parse ShareX JSON history file.";
+            return false;
+        }
+
+        // Legacy unwrapped ShareX format: comma between objects, optional trailing comma(s) at EOF.
+        if (sep == ',') {
+            (void)reader.get(sep);
+            reader.skip_ws_and_nul();
+            char after = '\0';
+            if (!reader.peek(after)) break;
+            if (after == ',') {
+                while (reader.peek(after) && (after == ',' || is_ascii_space(after) || after == '\0')) {
+                    (void)reader.get(after);
+                }
+                if (reader.eof()) break;
+                if (error) *error = "Failed to parse ShareX JSON history file.";
+                return false;
+            }
+            continue;
+        }
+        if (error) *error = "Failed to parse ShareX JSON history file.";
+        return false;
+    }
+
+    // Guard against accidentally selecting a non-history ShareX JSON config (e.g. ApplicationConfig.json).
+    if (!result.cancelled && processed > 0u && !looks_like_history) {
+        if (error) *error = "This JSON file does not appear to be a ShareX history file.";
+        return false;
     }
 
     if (!flush_import_batch(store, batch, result, error)) return false;
-    if (on_progress) on_progress(processed, total);
+    if (on_progress) on_progress(processed, 0);
     return true;
 }
 

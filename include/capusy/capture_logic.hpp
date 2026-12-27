@@ -592,4 +592,50 @@ inline void convert_bgra_row_to_bgr24(const uint8_t* src_bgra, uint8_t* dst_bgr,
     }
 }
 
+struct RasterDimensions {
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+
+/// Picks the smallest valid candidate raster whose dimensions are at least `target_w × target_h`
+/// (falling back to index 0 when no smaller candidate is large enough), so generating smaller
+/// thumbnails reuses an already-downsampled tier instead of re-reading a full 4K+ capture.
+[[nodiscard]] inline size_t select_best_downsample_source_index(
+    std::span<const RasterDimensions> candidates, uint32_t target_w, uint32_t target_h) noexcept {
+    size_t best = 0;
+    uint64_t best_area = std::numeric_limits<uint64_t>::max();
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        if (c.w == 0u || c.h == 0u) continue;
+        if (c.w >= target_w && c.h >= target_h) {
+            const uint64_t area = static_cast<uint64_t>(c.w) * static_cast<uint64_t>(c.h);
+            if (area < best_area) {
+                best_area = area;
+                best = i;
+            }
+        }
+    }
+    return best;
+}
+
+/// Nearest-neighbor downsamples a tightly-packed 32bpp BGRA image (`src_w × src_h`) into `dst_bgra`
+/// (`dst_w × dst_h`) using 32.32 fixed-point horizontal stepping to avoid per-pixel integer division.
+inline void downsample_bgra_nearest(const uint8_t* __restrict src_bgra, uint32_t src_w, uint32_t src_h,
+                                    uint8_t* __restrict dst_bgra, uint32_t dst_w, uint32_t dst_h) noexcept {
+    if (!src_bgra || !dst_bgra || src_w == 0u || src_h == 0u || dst_w == 0u || dst_h == 0u) return;
+    const uint64_t step_x = (static_cast<uint64_t>(src_w) << 32u) / dst_w;
+    for (uint32_t yy = 0; yy < dst_h; ++yy) {
+        const auto sy = static_cast<uint32_t>((static_cast<uint64_t>(yy) * src_h) / dst_h);
+        const auto* __restrict srow =
+            reinterpret_cast<const uint32_t*>(src_bgra + (static_cast<size_t>(sy) * src_w * 4u));
+        auto* __restrict drow =
+            reinterpret_cast<uint32_t*>(dst_bgra + (static_cast<size_t>(yy) * dst_w * 4u));
+        uint64_t sx_fp = 0;
+        for (uint32_t xx = 0; xx < dst_w; ++xx) {
+            drow[xx] = srow[static_cast<size_t>(sx_fp >> 32u)];
+            sx_fp += step_x;
+        }
+    }
+}
+
 } // namespace capusy
