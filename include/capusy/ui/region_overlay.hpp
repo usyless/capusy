@@ -111,9 +111,14 @@ struct Annotation {
 
 /// Renders a single annotation onto `dc` shifted by `(-offset_x, -offset_y)` and divided by `scale`
 /// (pass `scale = 1.0f` for 1:1 physical export, or `monitor_dpi / 96.0f` for DPI-aware overlay display).
+/// When `live_drawing` is true for freehand strokes, avoids O(N^2) PathGeometry rebuilds on every mouse-move
+/// frame by drawing only segments intersecting `dirty_clip` (wrapped in a tightly bounded layer for Highlighter
+/// so semi-transparent caps composite uniformly without double-blending).
 inline void render_annotation(ID2D1DeviceContext6* dc, ID2D1Factory* factory, ID2D1SolidColorBrush* brush,
                               ID2D1StrokeStyle* round_stroke, const Annotation& a,
-                              float offset_x, float offset_y, float scale) noexcept {
+                              float offset_x, float offset_y, float scale,
+                              bool live_drawing = false,
+                              std::optional<D2D1_RECT_F> dirty_clip = std::nullopt) noexcept {
     if (!dc || !brush || a.points.empty()) return;
     const float inv_s = scale > 0.0f ? (1.0f / scale) : 1.0f;
     const auto to_local = [&](D2D1_POINT_2F p) noexcept -> D2D1_POINT_2F {
@@ -134,6 +139,55 @@ inline void render_annotation(ID2D1DeviceContext6* dc, ID2D1Factory* factory, ID
             if (a.points.size() == 1) {
                 const D2D1_POINT_2F p = to_local(a.points[0]);
                 dc->FillEllipse(D2D1::Ellipse(p, stroke_w * 0.5f, stroke_w * 0.5f), brush);
+                break;
+            }
+            if (live_drawing) {
+                const float eff_scale = scale > 0.0f ? scale : 1.0f;
+                const bool has_clip = dirty_clip.has_value();
+                const float half_w_vpx = (stroke_w * eff_scale * 0.5f) + 4.0f;
+                const float clip_min_x = has_clip ? (offset_x + (dirty_clip->left * eff_scale) - half_w_vpx) : 0.0f;
+                const float clip_max_x = has_clip ? (offset_x + (dirty_clip->right * eff_scale) + half_w_vpx) : 0.0f;
+                const float clip_min_y = has_clip ? (offset_y + (dirty_clip->top * eff_scale) - half_w_vpx) : 0.0f;
+                const float clip_max_y = has_clip ? (offset_y + (dirty_clip->bottom * eff_scale) + half_w_vpx) : 0.0f;
+
+                const bool needs_layer = (a.tool == DrawTool::Highlighter) || (col.a < 0.999f);
+                if (needs_layer) {
+                    D2D1_RECT_F layer_bounds = annotation_bounds_dip(a, offset_x, offset_y, inv_s);
+                    if (has_clip) {
+                        layer_bounds.left = std::max(layer_bounds.left, dirty_clip->left - 1.0f);
+                        layer_bounds.top = std::max(layer_bounds.top, dirty_clip->top - 1.0f);
+                        layer_bounds.right = std::min(layer_bounds.right, dirty_clip->right + 1.0f);
+                        layer_bounds.bottom = std::min(layer_bounds.bottom, dirty_clip->bottom + 1.0f);
+                    }
+                    if (layer_bounds.right <= layer_bounds.left || layer_bounds.bottom <= layer_bounds.top) break;
+                    const D2D1_LAYER_PARAMETERS1 lp = D2D1::LayerParameters1(
+                        layer_bounds,
+                        nullptr,
+                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        D2D1::IdentityMatrix(),
+                        col.a,
+                        nullptr,
+                        D2D1_LAYER_OPTIONS1_NONE);
+                    dc->PushLayer(lp, nullptr);
+                    D2D1_COLOR_F opaque_col = col;
+                    opaque_col.a = 1.0f;
+                    brush->SetColor(opaque_col);
+                }
+
+                for (size_t i = 1; i < a.points.size(); ++i) {
+                    const D2D1_POINT_2F p0 = a.points[i - 1];
+                    const D2D1_POINT_2F p1 = a.points[i];
+                    if (has_clip &&
+                        (std::max(p0.x, p1.x) < clip_min_x || std::min(p0.x, p1.x) > clip_max_x ||
+                         std::max(p0.y, p1.y) < clip_min_y || std::min(p0.y, p1.y) > clip_max_y)) {
+                        continue;
+                    }
+                    dc->DrawLine(to_local(p0), to_local(p1), brush, stroke_w, round_stroke);
+                }
+
+                if (needs_layer) {
+                    dc->PopLayer();
+                }
                 break;
             }
             // Cache a unified PathGeometry in virtual-pixel coordinates (with quadratic midpoint smoothing)
@@ -1317,7 +1371,7 @@ private:
             mw.pending_dirty.clear();
         }
 
-        // Warm the tiny 64x64 CPU pixel tile outside D2D BeginDraw/EndDraw when the loupe will render.
+        // Warm the 256x256 CPU pixel tile outside D2D BeginDraw/EndDraw when the loupe will render.
         if (should_show_loupe(mw)) {
             ensure_loupe_tile_cached(cursor_vpt_);
         }
@@ -1495,7 +1549,16 @@ private:
                 }
                 if (active_annotation_ &&
                     (!cv.has_dirty_clip() || cv.intersects_clip(annotation_bounds_dip(*active_annotation_, mon_x, mon_y, inv_s), 2.0f))) {
-                    render_annotation(cv.dc(), fac, br, round_stroke_.get(), *active_annotation_, mon_x, mon_y, s);
+                    D2D1_RECT_F active_clip = cl;
+                    if (const auto dclip = cv.dirty_clip()) {
+                        active_clip.left = std::max(active_clip.left, dclip->left);
+                        active_clip.top = std::max(active_clip.top, dclip->top);
+                        active_clip.right = std::min(active_clip.right, dclip->right);
+                        active_clip.bottom = std::min(active_clip.bottom, dclip->bottom);
+                    }
+                    if (active_clip.right > active_clip.left && active_clip.bottom > active_clip.top) {
+                        render_annotation(cv.dc(), fac, br, round_stroke_.get(), *active_annotation_, mon_x, mon_y, s, true, active_clip);
+                    }
                 }
                 cv.pop_clip();
             }
@@ -3535,7 +3598,7 @@ private:
     OverlayMode mode_ = OverlayMode::Screenshot;
     bool has_frozen_frame_ = false;
     RECT virtual_bounds_{};
-    static constexpr UINT LOUPE_TILE_SIZE = 64u;
+    static constexpr UINT LOUPE_TILE_SIZE = 256u;
     mutable wil::com_ptr<ID3D11Texture2D> loupe_staging_;
     mutable RECT loupe_tile_rect_{};
     mutable std::vector<uint8_t> loupe_tile_;

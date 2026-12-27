@@ -113,7 +113,7 @@ public:
             return;
         }
 
-        sync_state(false);
+        sync_state(false, true);
         apply_dark_window(hwnd_, DWMSBT_MAINWINDOW, true);
         minimized_ = false;
         window_active_ = true;
@@ -216,6 +216,11 @@ public:
     void sync_and_invalidate() {
         sync_state(false);
         invalidate();
+    }
+
+    void refresh_history_stats() {
+        if (auto st = sh_.history.stats()) stats_ = *st;
+        if (tab_ == TAB_ABOUT) invalidate();
     }
 
     void refresh_audio_devices() {
@@ -451,7 +456,7 @@ private:
         sh_.call([this] { invalidate(); });
     }
 
-    void sync_state(bool animate) {
+    void sync_state(bool animate, bool refresh_audio = false) {
         startup_enabled_ = is_startup_enabled();
         win_prtscn_disabled_ = is_windows_printscreen_snipping_disabled();
         save_dir_w_ = resolve_save_dir(sh_.settings).wstring();
@@ -486,8 +491,10 @@ private:
         sw_rec_mic_.set(sh_.settings.record_mic_audio ? 1.0f : 0.0f, animate);
         sw_auto_update_.set(sh_.settings.auto_check_updates ? 1.0f : 0.0f, animate);
         if (!animate) {
-            desktop_devices_ = enumerate_audio_devices(AudioFlow::Render);
-            mic_devices_ = enumerate_audio_devices(AudioFlow::Capture);
+            if (refresh_audio) {
+                desktop_devices_ = enumerate_audio_devices(AudioFlow::Render);
+                mic_devices_ = enumerate_audio_devices(AudioFlow::Capture);
+            }
             if (!codecs_probed_) {
                 hevc_support_ = probe_video_encoder_support(MFVideoFormat_HEVC);
                 av1_support_ = probe_av1_encoder_support();

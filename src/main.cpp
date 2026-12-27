@@ -215,7 +215,7 @@ private:
         sh_.on_visibility_changed = [this] { schedule_idle_trim(); };
         sh_.on_history_changed = [this] {
             if (history_win_ && history_win_->visible()) history_win_->reload_entries(true);
-            if (settings_win_ && settings_win_->visible()) settings_win_->sync_and_invalidate();
+            if (settings_win_ && settings_win_->visible()) settings_win_->refresh_history_stats();
         };
         sh_.on_redraw_all = [this] {
             if (history_win_ && history_win_->visible()) history_win_->invalidate();
@@ -645,7 +645,7 @@ private:
             history_win_->on_capture_saved(job_id, saved ? entry_id : 0);
         }
         if (settings_win_ && settings_win_->visible()) {
-            settings_win_->sync_and_invalidate();
+            settings_win_->refresh_history_stats();
         }
         schedule_clipboard_trim();
         schedule_idle_trim();
@@ -715,17 +715,16 @@ private:
             history_win_->on_pending_capture_added();
         }
 
-        // 3. Show the corner thumbnail toast immediately with a "Saving…" state (zero disk wait).
-        if (sh_.settings.show_corner_toast) {
-            toast_win_->show_capture(L"", shared_raster.get(), cap_w, cap_h, false, false, L"MP4", 0, true, job_id);
+        // 3. Put the in-memory capture on the clipboard immediately (instant CF_DIB, zero Shell/disk stalls)
+        //    before toast downsampling/presentation so the clipboard is ready sooner and the toast renders once.
+        bool copied = false;
+        if (auto_copy) {
+            copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker, sh_.gfx.wic());
         }
 
-        // 4. Put the in-memory capture on the clipboard immediately (instant CF_DIB, zero Shell/disk stalls).
-        if (auto_copy) {
-            const bool copied = copy_live_capture_to_clipboard(shared_raster, state, &sh_.clipboard_tracker, sh_.gfx.wic());
-            if (sh_.settings.show_corner_toast) {
-                toast_win_->update_capture_copied(job_id, copied);
-            }
+        // 4. Show the corner thumbnail toast immediately with a "Saving…" state (zero disk wait).
+        if (sh_.settings.show_corner_toast) {
+            toast_win_->show_capture(L"", shared_raster.get(), cap_w, cap_h, false, copied, L"MP4", 0, true, job_id);
         }
     }
 
