@@ -2465,6 +2465,11 @@ private:
                 err = "Unexpected error during ShareX history import.";
             }
 
+            // Release bulk-import SQLite page cache and purge temporary JSON/import buffers
+            // on the worker thread before exiting, even while SettingsWindow stays open.
+            sh_.history.release_memory();
+            collect_heap_memory(true);
+
             sh_.call([this, ok, res, filename, err = std::move(err)] { // NOLINT(bugprone-exception-escape)
                 if (sharex_job_.thread.joinable()) sharex_job_.thread.join();
                 sharex_job_.busy = false;
@@ -2485,6 +2490,7 @@ private:
                 if (ok && res.imported > 0 && sh_.on_history_changed) {
                     sh_.on_history_changed();
                 }
+                collect_heap_memory(true);
                 if (sh_.on_visibility_changed) sh_.on_visibility_changed();
                 invalidate();
             });

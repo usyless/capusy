@@ -21,7 +21,21 @@
 #include <capusy_version.h>
 #include "string_helpers.hpp"
 
+#if defined(USYLIBPP_ENABLE_MIMALLOC) && __has_include(<mimalloc.h>)
+#include <mimalloc.h>
+#define CAPUSY_HAS_MIMALLOC_HEADER 1
+#endif
+
 namespace capusy {
+
+/// Prompts mimalloc (when linked) to collect freed pages and purge unused arenas back to the OS.
+inline void collect_heap_memory(bool force = true) noexcept {
+#ifdef CAPUSY_HAS_MIMALLOC_HEADER
+    mi_collect(force);
+#else
+    (void)force;
+#endif
+}
 
 namespace fs = std::filesystem;
 

@@ -650,7 +650,7 @@ public:
         picker_sv_bmp_h_ = -1.0f;
         loupe_staging_.reset();
         loupe_tile_rect_ = {};
-        loupe_tile_.clear();
+        std::vector<uint8_t>{}.swap(loupe_tile_);
         if (active()) {
             cancel();
         }

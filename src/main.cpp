@@ -13,11 +13,6 @@
 
 #include "resource.h"
 
-#if defined(USYLIBPP_ENABLE_MIMALLOC) && __has_include(<mimalloc.h>)
-#include <mimalloc.h>
-#define CAPUSY_HAS_MIMALLOC_HEADER 1
-#endif
-
 #include <shellapi.h>
 
 #include <condition_variable>
@@ -438,6 +433,11 @@ private:
     }
 
     void on_recording_finished(RecordingResult res) {
+        const auto finish_cleanup = wil::scope_exit([this, &res] {
+            res.first_frame.reset();
+            collect_heap_memory(true);
+            schedule_idle_trim();
+        });
         recorder_.stop_sync();
         sh_.recording_active = false;
         recording_stopping_ = false;
@@ -451,7 +451,6 @@ private:
         if (history_win_->visible()) history_win_->invalidate();
         if (settings_win_->visible()) settings_win_->invalidate();
         if (res.cancelled) {
-            schedule_idle_trim();
             return;
         }
         if (!res.ok) {
@@ -459,7 +458,6 @@ private:
                 balloon_target_tab_ = SettingsWindow::TAB_RECORDING;
                 show_balloon(to_wide(res.error), NIIF_ERROR);
             }
-            schedule_idle_trim();
             return;
         }
 
@@ -496,7 +494,6 @@ private:
             toast_win_->show_capture(res.path.wstring(), res.first_frame ? &*res.first_frame : nullptr,
                                      res.width, res.height, true, copied, badge, entry.id);
         }
-        schedule_idle_trim();
     }
 
     void start_capture_workers() {
@@ -922,9 +919,7 @@ private:
             !recorder_.recording() &&
             !(region_overlay_ && region_overlay_->active())) {
             if (sh_.capture_pool) sh_.capture_pool->trim();
-#ifdef CAPUSY_HAS_MIMALLOC_HEADER
-            mi_collect(true);
-#endif
+            collect_heap_memory(true);
         }
     }
 
@@ -952,10 +947,9 @@ private:
         sh_.previews.stop();
         sh_.fonts.clear_caches();
         sh_.history.release_memory();
+        sh_.recycle_bin.trim();
         sh_.gfx.release_device();
-#ifdef CAPUSY_HAS_MIMALLOC_HEADER
-        mi_collect(true);
-#endif
+        collect_heap_memory(true);
     }
 
     // ------------------------------------------------------------------------------------------

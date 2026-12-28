@@ -247,6 +247,9 @@ public:
             mic_audio_active_.store(false, std::memory_order_release);
             active_.store(false, std::memory_order_release);
             if (on_finished) on_finished(std::move(res));
+            // Purge large video/GIF buffers freed on this worker thread immediately,
+            // even while HistoryWindow or SettingsWindow remains open.
+            collect_heap_memory(true);
         });
         return true;
     }

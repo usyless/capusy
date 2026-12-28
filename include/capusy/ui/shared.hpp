@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <dwmapi.h>
 #include <memory>
@@ -41,10 +42,14 @@ inline constexpr UINT WM_APP_AUDIO_DEVICES = WM_APP + 14;
 inline bool delete_files_to_recycle_bin(std::span<const std::wstring> paths);
 
 /// Background STA worker that moves files to the Windows Recycle Bin off the UI thread.
-/// Rapid deletions coalesce into a single `SHFileOperationW` batch, and the destructor
-/// drains all pending paths before exiting so queued deletes are never dropped.
+/// Rapid deletions coalesce into a single `SHFileOperationW` batch, excess vector capacity
+/// is released after large bulk deletes, the STA thread exits after an idle timeout to avoid
+/// retaining an idle thread/apartment forever, and the destructor drains all pending paths.
 class AsyncRecycleBin {
 public:
+    static constexpr size_t MAX_RETAINED_CAPACITY = 64;
+    static constexpr auto IDLE_TIMEOUT = std::chrono::seconds{10};
+
     AsyncRecycleBin() = default;
     AsyncRecycleBin(const AsyncRecycleBin&) = delete;
     AsyncRecycleBin& operator=(const AsyncRecycleBin&) = delete;
@@ -57,11 +62,16 @@ public:
         {
             const std::scoped_lock lk{mx_};
             if (stopping_) return;
-            ensure_worker_locked();
-            pending_.reserve(pending_.size() + paths.size());
+            const size_t before = pending_.size();
+            pending_.reserve(before + paths.size());
             for (auto& p : paths) {
                 if (!p.empty()) pending_.push_back(std::move(p));
             }
+            if (pending_.size() == before) {
+                shrink_if_empty_and_large(pending_);
+                return;
+            }
+            ensure_worker_locked();
         }
         cv_.notify_one();
     }
@@ -71,25 +81,53 @@ public:
         {
             const std::scoped_lock lk{mx_};
             if (stopping_) return;
-            ensure_worker_locked();
             pending_.push_back(std::move(path));
+            ensure_worker_locked();
         }
         cv_.notify_one();
+    }
+
+    /// Reaps an idle-exited worker thread handle without blocking an active worker
+    /// and releases excess pending vector capacity.
+    void trim() noexcept {
+        std::jthread finished;
+        {
+            const std::scoped_lock lk{mx_};
+            shrink_if_empty_and_large(pending_);
+            if (!worker_running_ && worker_.joinable()) {
+                finished = std::move(worker_);
+            }
+        }
+        if (finished.joinable()) finished.join();
     }
 
     void shutdown() noexcept {
+        std::jthread to_join;
         {
             const std::scoped_lock lk{mx_};
             stopping_ = true;
+            to_join = std::move(worker_);
         }
         cv_.notify_one();
-        if (worker_.joinable()) worker_.join();
+        if (to_join.joinable()) to_join.join();
+        const std::scoped_lock lk{mx_};
+        std::vector<std::wstring>{}.swap(pending_);
     }
 
 private:
+    static void shrink_if_empty_and_large(std::vector<std::wstring>& v) noexcept {
+        if (v.empty() && v.capacity() > MAX_RETAINED_CAPACITY) {
+            std::vector<std::wstring>{}.swap(v);
+        }
+    }
+
     void ensure_worker_locked() {
-        if (worker_.joinable()) return;
+        if (worker_running_) return;
+        // Once worker_running_ is false, any previous worker has exited its loop and will never
+        // re-acquire mx_, so joining here only waits for thread teardown.
+        if (worker_.joinable()) worker_.join();
         worker_ = std::jthread([this] { run(); });
+        worker_running_ = true;
     }
 
     void run() {
@@ -102,11 +140,23 @@ private:
         std::vector<std::wstring> batch;
         for (;;) {
             batch.clear();
+            const bool shrank_batch = batch.capacity() > MAX_RETAINED_CAPACITY;
+            if (shrank_batch) {
+                std::vector<std::wstring>{}.swap(batch);
+                collect_heap_memory(true);
+            }
             {
                 std::unique_lock lk{mx_};
-                cv_.wait(lk, [this] { return stopping_ || !pending_.empty(); });
+                shrink_if_empty_and_large(pending_);
+                const bool ready = cv_.wait_for(lk, IDLE_TIMEOUT, [this] {
+                    return stopping_ || !pending_.empty();
+                });
                 if (pending_.empty()) {
-                    if (stopping_) break;
+                    if (stopping_ || !ready) {
+                        std::vector<std::wstring>{}.swap(pending_);
+                        worker_running_ = false;
+                        break;
+                    }
                     continue;
                 }
                 batch.swap(pending_);
@@ -116,12 +166,14 @@ private:
             } catch (...) { // NOLINT(bugprone-empty-catch)
             }
         }
+        std::vector<std::wstring>{}.swap(batch);
     }
 
     std::mutex mx_;
     std::condition_variable cv_;
     std::vector<std::wstring> pending_;
     bool stopping_ = false;
+    bool worker_running_ = false;
     std::jthread worker_;
 };
 
