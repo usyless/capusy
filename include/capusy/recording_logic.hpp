@@ -297,12 +297,15 @@ inline constexpr uint16_t GIF_MAX_FRAME_DELAY_CS = 500u;
 }
 
 /// Resolves the next frame slot index for drift-free CFR pacing with A/V sync protection.
-/// When on time (or slightly behind by <= 1 frame), preserves exact `next_idx` on the CFR grid.
-/// If a stall causes the pipeline to fall behind by > 1 frame, advances to `wall_slot` so A/V sync never drifts.
+/// When on time (or behind by <= 1 frame interval), preserves exact `next_idx` on the CFR grid.
+/// If a stall causes the pipeline to fall behind by > 1 frame interval, advances to `wall_slot`
+/// so A/V sync never drifts and sustained overload avoids multi-frame speedup/freeze sawtooths.
 [[nodiscard]] constexpr uint64_t resolve_next_frame_slot(uint64_t next_idx, int64_t elapsed_ns, uint32_t fps) noexcept {
     if (elapsed_ns <= 0 || fps == 0u) return next_idx;
+    const int64_t one_frame_late_ns = frame_index_to_ns(next_idx + 1ull, fps);
+    if (elapsed_ns <= one_frame_late_ns) return next_idx;
     const uint64_t wall_slot = (static_cast<uint64_t>(elapsed_ns) * static_cast<uint64_t>(fps)) / 1'000'000'000ull;
-    return (wall_slot > next_idx + 1ull) ? wall_slot : next_idx;
+    return std::max(next_idx, wall_slot);
 }
 
 struct RectI {
@@ -312,13 +315,113 @@ struct RectI {
     int bottom = 0;
 };
 
-/// Computes the Windows 11 24H2+ `IGraphicsCaptureSession5::MinUpdateInterval` (in 100ns units)
-/// to throttle redundant DWM frame-pool copies on high-Hz monitors while keeping 2x Nyquist headroom.
-/// Enabled up to 120 FPS (e.g. 60 FPS -> 8.33 ms / 120 Hz cap; 120 FPS -> 4.17 ms / 240 Hz cap).
-[[nodiscard]] constexpr int64_t wgc_min_update_interval_100ns(uint32_t target_fps) noexcept {
-    if (target_fps == 0u || target_fps > 120u) return 0ll;
-    return 10'000'000ll / static_cast<int64_t>(static_cast<uint64_t>(target_fps) * 2ull);
+/// Computes the integer WGC vblank skip factor `k >= 1` for a monitor at `monitor_refresh_hz`
+/// when recording at `target_fps`, preserving >= 2x Nyquist headroom whenever throttling is active.
+[[nodiscard]] constexpr uint64_t wgc_throttle_skip_factor(uint32_t target_fps, uint32_t monitor_refresh_hz) noexcept {
+    if (target_fps == 0u || target_fps > 120u || monitor_refresh_hz == 0u) return 1ull;
+    const uint64_t nyquist_hz = static_cast<uint64_t>(target_fps) * 2ull;
+    const uint64_t skip_k = static_cast<uint64_t>(monitor_refresh_hz) / nyquist_hz;
+    return (skip_k >= 2ull) ? skip_k : 1ull;
 }
+
+/// Computes a jitter-safe Windows 11 24H2+ `IGraphicsCaptureSession5::MinUpdateInterval` (in 100ns units)
+/// to throttle redundant DWM frame-pool copies on very high-Hz monitors while preserving >= 2x Nyquist
+/// headroom and a full +/- 0.5 monitor-vblank margin so DWM never drops frames on 60/120/144/165/240 Hz displays.
+/// Returns 0 (unthrottled) when `monitor_refresh_hz` is unknown or has no integer skip factor `>= 2`.
+[[nodiscard]] constexpr int64_t wgc_min_update_interval_100ns(
+    uint32_t target_fps, uint32_t monitor_refresh_hz = 0u) noexcept {
+    const uint64_t skip_k = wgc_throttle_skip_factor(target_fps, monitor_refresh_hz);
+    if (skip_k < 2ull) return 0ll;
+    // Midpoint between vblank (k - 1) and vblank k: (k - 0.5) / monitor_refresh_hz.
+    return static_cast<int64_t>(
+        (((2ull * skip_k) - 1ull) * 10'000'000ull) / (2ull * static_cast<uint64_t>(monitor_refresh_hz)));
+}
+
+/// Returns the expected WGC frame delivery period in nanoseconds for `monitor_refresh_hz` after applying
+/// `wgc_min_update_interval_100ns(target_fps, monitor_refresh_hz)`. Falls back to 60 Hz when unknown.
+[[nodiscard]] constexpr int64_t wgc_delivery_period_ns(
+    uint32_t target_fps, uint32_t monitor_refresh_hz = 0u) noexcept {
+    const uint32_t hz = (monitor_refresh_hz > 0u) ? monitor_refresh_hz : 60u;
+    const uint64_t skip_k = wgc_throttle_skip_factor(target_fps, monitor_refresh_hz);
+    return static_cast<int64_t>((skip_k * 1'000'000'000ull) / static_cast<uint64_t>(hz));
+}
+
+/// Keeps the capture pacer's wakeup phase centered away from WGC's `FrameArrived` edge so small
+/// DWM/timer jitter cannot trap a recording in alternating duplicate/skipped-frame judder.
+/// Only shifts the wakeup deadline (`wake_offset_ns()` in `[0, half_period_ns]`), never CFR sample timestamps.
+class WgcPhaseGuard {
+public:
+    void configure(uint32_t target_fps, uint32_t monitor_refresh_hz) noexcept {
+        shifted_ = false;
+        danger_streak_ = 0u;
+        cooldown_frames_ = 0u;
+        delivery_period_ns_ = wgc_delivery_period_ns(target_fps, monitor_refresh_hz);
+        const int64_t frame_period_ns = (target_fps > 0u)
+            ? (1'000'000'000ll / static_cast<int64_t>(target_fps))
+            : 16'666'667ll;
+        half_period_ns_ = std::min(delivery_period_ns_ / 2ll, frame_period_ns / 2ll);
+        // Danger zone around the WGC delivery boundary: 40% of half-period, capped at 2.5 ms.
+        margin_ns_ = std::min<int64_t>(2'500'000ll, (half_period_ns_ * 2ll) / 5ll);
+    }
+
+    /// Initial wait after the first `FrameArrived` timestamp before anchoring `t0`,
+    /// centering frame deadlines midway between monitor vblanks.
+    [[nodiscard]] constexpr int64_t initial_phase_delay_ns() const noexcept { return half_period_ns_; }
+
+    /// Current bounded wakeup offset in `[0, half_period_ns]` added to `t0 + frame_index_to_ns(slot, fps)`.
+    [[nodiscard]] constexpr int64_t wake_offset_ns() const noexcept { return shifted_ ? half_period_ns_ : 0ll; }
+
+    /// Observes a capture tick (`now_ns`, latest WGC `FrameArrived` timestamp `last_arrived_ns`, and whether
+    /// a fresh WGC frame was consumed on this tick). Flips wakeup phase by `half_period_ns` if consecutive ticks
+    /// land inside the WGC delivery jitter zone. Returns true when a phase flip occurred.
+    bool observe(int64_t now_ns, int64_t last_arrived_ns, bool got_new_frame) noexcept {
+        if (half_period_ns_ <= 0ll || margin_ns_ <= 0ll || last_arrived_ns <= 0ll) {
+            danger_streak_ = 0u;
+            return false;
+        }
+        if (cooldown_frames_ > 0u) {
+            --cooldown_frames_;
+            danger_streak_ = 0u;
+            return false;
+        }
+        const int64_t age_ns = now_ns - last_arrived_ns;
+        bool in_danger = false;
+        if (got_new_frame) {
+            if (age_ns >= 0ll && age_ns <= delivery_period_ns_) {
+                in_danger = (age_ns < margin_ns_) || (age_ns > (delivery_period_ns_ - margin_ns_));
+            }
+        } else {
+            // Missed a frame right at the delivery boundary (e.g. WGC arrived ~0.2 ms after wakeup):
+            // `last_arrived_ns` is ~1 delivery period old, unlike a genuinely static screen (`age >> period`).
+            in_danger = (age_ns >= (delivery_period_ns_ - margin_ns_)) &&
+                        (age_ns <= (delivery_period_ns_ + margin_ns_));
+        }
+
+        if (!in_danger) {
+            danger_streak_ = 0u;
+            return false;
+        }
+        ++danger_streak_;
+        if (danger_streak_ >= DANGER_STREAK_THRESHOLD) {
+            shifted_ = !shifted_;
+            danger_streak_ = 0u;
+            cooldown_frames_ = COOLDOWN_FRAMES;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr uint32_t DANGER_STREAK_THRESHOLD = 4u;
+    static constexpr uint32_t COOLDOWN_FRAMES = 16u;
+
+    int64_t delivery_period_ns_ = 0;
+    int64_t half_period_ns_ = 0;
+    int64_t margin_ns_ = 0;
+    bool shifted_ = false;
+    uint32_t danger_streak_ = 0;
+    uint32_t cooldown_frames_ = 0;
+};
 
 /// Expands optional bounding box `acc` to include non-empty rectangle `r`.
 constexpr void union_rect_i(std::optional<RectI>& acc, RectI r) noexcept {

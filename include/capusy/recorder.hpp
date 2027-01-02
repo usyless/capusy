@@ -127,12 +127,110 @@ struct CodecEncoderSupport {
     return probe_video_encoder_support(MFVideoFormat_AV1);
 }
 
+/// Temporarily opts the current process out of Windows 11 EcoQoS / background timer-resolution throttling
+/// while a recording is active (critical for tray-only full-screen recordings with no visible window).
+class RecordingPowerThrottleGuard {
+public:
+    RecordingPowerThrottleGuard() noexcept {
+        constexpr ULONG kExecSpeed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        constexpr ULONG kIgnoreTimer = 0x4u; // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION (Win11 22H2+)
+        PROCESS_POWER_THROTTLING_STATE state{};
+        state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        state.ControlMask = kExecSpeed | kIgnoreTimer;
+        state.StateMask = 0u;
+        if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state))) {
+            applied_ = true;
+            return;
+        }
+        state.ControlMask = kExecSpeed;
+        state.StateMask = 0u;
+        if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state))) {
+            applied_ = true;
+        }
+    }
+    RecordingPowerThrottleGuard(const RecordingPowerThrottleGuard&) = delete;
+    RecordingPowerThrottleGuard& operator=(const RecordingPowerThrottleGuard&) = delete;
+    RecordingPowerThrottleGuard(RecordingPowerThrottleGuard&&) = delete;
+    RecordingPowerThrottleGuard& operator=(RecordingPowerThrottleGuard&&) = delete;
+    ~RecordingPowerThrottleGuard() {
+        if (!applied_) return;
+        PROCESS_POWER_THROTTLING_STATE state{};
+        state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        state.ControlMask = 0u;
+        state.StateMask = 0u;
+        (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+    }
+
+private:
+    bool applied_ = false;
+};
+
+/// Registers the current thread with Windows MMCSS (e.g. `L"Capture"` or `L"Pro Audio"`) for deterministic
+/// multimedia scheduling even behind fullscreen games, reverting automatically on scope exit.
+class MmcssThreadGuard {
+public:
+    explicit MmcssThreadGuard(const wchar_t* task_name) noexcept {
+        mod_ = LoadLibraryW(L"avrt.dll");
+        if (!mod_) return;
+        using SetFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+        auto* set_fn = reinterpret_cast<SetFn>(GetProcAddress(mod_, "AvSetMmThreadCharacteristicsW"));
+        revert_fn_ = reinterpret_cast<RevertFn>(GetProcAddress(mod_, "AvRevertMmThreadCharacteristics"));
+        if (set_fn && revert_fn_) {
+            DWORD task_idx = 0u;
+            handle_ = set_fn(task_name, &task_idx);
+        }
+        if (!handle_) {
+            FreeLibrary(mod_);
+            mod_ = nullptr;
+            revert_fn_ = nullptr;
+        }
+    }
+    MmcssThreadGuard(const MmcssThreadGuard&) = delete;
+    MmcssThreadGuard& operator=(const MmcssThreadGuard&) = delete;
+    MmcssThreadGuard(MmcssThreadGuard&&) = delete;
+    MmcssThreadGuard& operator=(MmcssThreadGuard&&) = delete;
+    ~MmcssThreadGuard() {
+        if (handle_ && revert_fn_) (void)revert_fn_(handle_);
+        if (mod_) FreeLibrary(mod_);
+    }
+
+private:
+    using RevertFn = BOOL(WINAPI*)(HANDLE);
+    HMODULE mod_ = nullptr;
+    RevertFn revert_fn_ = nullptr;
+    HANDLE handle_ = nullptr;
+};
+
 /// High-resolution frame pacer using Windows 10 1803+ `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (~0.5 ms granularity)
 /// plus a brief final yield window so 60–240 FPS recordings hit accurate frame intervals without global `timeBeginPeriod`.
+/// Falls back to scoped `timeBeginPeriod(1)` only if high-resolution waitable timer creation fails.
 class HighResFramePacer {
 public:
     HighResFramePacer() noexcept {
         timer_.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+        if (!timer_) {
+            winmm_ = LoadLibraryW(L"winmm.dll");
+            if (winmm_) {
+                using PeriodFn = UINT(WINAPI*)(UINT);
+                auto* begin_fn = reinterpret_cast<PeriodFn>(GetProcAddress(winmm_, "timeBeginPeriod"));
+                end_period_fn_ = reinterpret_cast<PeriodFn>(GetProcAddress(winmm_, "timeEndPeriod"));
+                if (begin_fn && end_period_fn_ && begin_fn(1u) == 0u) {
+                    period_active_ = true;
+                } else {
+                    FreeLibrary(winmm_);
+                    winmm_ = nullptr;
+                    end_period_fn_ = nullptr;
+                }
+            }
+        }
+    }
+    HighResFramePacer(const HighResFramePacer&) = delete;
+    HighResFramePacer& operator=(const HighResFramePacer&) = delete;
+    HighResFramePacer(HighResFramePacer&&) = delete;
+    HighResFramePacer& operator=(HighResFramePacer&&) = delete;
+    ~HighResFramePacer() {
+        if (period_active_ && end_period_fn_) (void)end_period_fn_(1u);
+        if (winmm_) FreeLibrary(winmm_);
     }
 
     void wait_until(std::chrono::steady_clock::time_point deadline, const std::atomic<bool>& stop_flag) noexcept {
@@ -165,7 +263,11 @@ public:
     }
 
 private:
+    using PeriodFn = UINT(WINAPI*)(UINT);
     wil::unique_handle timer_;
+    HMODULE winmm_ = nullptr;
+    PeriodFn end_period_fn_ = nullptr;
+    bool period_active_ = false;
 };
 
 /// Native Windows Media Foundation (MP4 H.264/HEVC/AV1 + AAC, WMV9 + WMA) and WIC Animated GIF region screen recorder.
@@ -704,6 +806,8 @@ private:
         res.height = h;
 
         const uint32_t fps = cfg.fps;
+        const RecordingPowerThrottleGuard power_guard;
+        const MmcssThreadGuard capture_mmcss{L"Capture"};
 
         const wgc_detail::RoScope ro{RO_INIT_MULTITHREADED};
         if (!ro.ok()) {
@@ -879,6 +983,7 @@ private:
         const bool can_defer_initial = surface.single_monitor_full_cover() &&
                                        (using_dxgi_nv12 || using_cpu_nv12 || (w == src_w && h == src_h));
         surface.wait_initial_frames(stop_requested_, 600u, can_defer_initial);
+        const auto initial_frame_time = std::chrono::steady_clock::now();
 
         // Pre-prime the double-buffered CPU staging slot BEFORE starting WASAPI streams and recording `t0`
         // so frame 0 never stalls the pacing loop. Thumbnail capture happens from frame 0's already-converted
@@ -901,6 +1006,21 @@ private:
             }
         }
 
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        HighResFramePacer pacer;
+        WgcPhaseGuard phase_guard;
+        phase_guard.configure(fps, surface.primary_monitor_refresh_hz());
+        if (const int64_t init_delay_ns = phase_guard.initial_phase_delay_ns();
+            init_delay_ns > 0ll && !stop_requested_.load(std::memory_order_acquire)) {
+            // Offset `t0` away from the WGC `FrameArrived` edge to the midpoint between monitor vblanks so
+            // subsequent ticks never lock onto the DWM delivery jitter boundary.
+            const int64_t arrive_ns = surface.latest_frame_arrived_ns();
+            const auto anchor = (arrive_ns > 0ll)
+                ? std::chrono::steady_clock::time_point{std::chrono::nanoseconds{arrive_ns}}
+                : initial_frame_time;
+            pacer.wait_until(anchor + std::chrono::nanoseconds{init_delay_ns}, stop_requested_);
+        }
+
         if (desktop_ok && !desktop_cap.start()) desktop_ok = false;
         if (mic_ok && !mic_cap.start()) mic_ok = false;
         desktop_audio_active_.store(desktop_ok, std::memory_order_release);
@@ -912,6 +1032,7 @@ private:
 
         if (has_audio) {
             audio_thread = std::jthread([&, t0, desktop_ok, mic_ok, audio_stream_idx, actual_audio_sr, actual_audio_ch] {
+                const MmcssThreadGuard audio_mmcss{L"Pro Audio"};
                 (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                 const ulp::win::COMWrapper<false> audio_com{static_cast<DWORD>(COINIT_MULTITHREADED)};
                 const uint32_t chunk_frames = std::max<uint32_t>(256u, actual_audio_sr / 50u); // 20 ms chunks
@@ -1006,9 +1127,6 @@ private:
             });
         }
 
-        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        HighResFramePacer pacer;
-
         // Dedicated video writer thread with a small bounded queue so synchronous IMFSinkWriter::WriteSample
         // stalls or writer_mx contention with the audio thread never block high-FPS capture pacing.
         constexpr size_t MAX_VIDEO_QUEUE = 8u;
@@ -1024,6 +1142,7 @@ private:
         std::atomic<bool> dxgi_shared_static_ok{true};
 
         std::jthread video_writer_thread([&] {
+            const MmcssThreadGuard writer_mmcss{L"Capture"};
             (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
             const ulp::win::COMWrapper<false> writer_com{static_cast<DWORD>(COINIT_MULTITHREADED)};
             for (;;) {
@@ -1108,7 +1227,7 @@ private:
         // double-buffered D3D11 staging texture into a locked buffer, eliminating intermediate scratch copies and
         // per-frame COM allocations. Reuse checks COM refcount == 1 so buffers still held by `last_cpu_buf`,
         // the queue, or the encoder MFT are never overwritten.
-        constexpr size_t MAX_CPU_BUFFER_POOL = 12u;
+        constexpr size_t MAX_CPU_BUFFER_POOL = 16u;
         constexpr size_t MAX_CPU_SAMPLE_POOL = 16u;
         std::vector<wil::com_ptr<IMFMediaBuffer>> cpu_buf_pool;
         std::vector<wil::com_ptr<IMFSample>> cpu_sample_pool;
@@ -1167,8 +1286,9 @@ private:
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             const auto now = std::chrono::steady_clock::now();
+            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
             const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - t0).count();
-            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
+            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns - phase_guard.wake_offset_ns(), fps);
             const LONGLONG ts_100ns = frame_index_to_100ns(slot, fps);
             const LONGLONG frame_dur_100ns = std::max<LONGLONG>(1ll, frame_index_to_100ns(slot + 1ull, fps) - ts_100ns);
 
@@ -1178,10 +1298,11 @@ private:
                 queue_full = (video_q.size() >= MAX_VIDEO_QUEUE);
             }
 
+            bool got_new_wgc_frame = false;
             if (queue_full || ts_100ns <= last_ts_100ns) {
                 // Always drain WGC frames even when the encoder queue is full so DWM never stalls,
                 // without lazily allocating `src_tex_` during single-monitor direct recording.
-                if (surface.drain_monitors_discard_if_direct()) {
+                if (surface.drain_monitors_discard_if_direct(&got_new_wgc_frame)) {
                     surface_dirty = true;
                 }
             } else {
@@ -1195,7 +1316,7 @@ private:
                     reclaim_idle_dxgi_samples();
                     const bool allow_shared_static = dxgi_shared_static_ok.load(std::memory_order_acquire);
                     if (const auto nv12 = surface.update_and_render_nv12_frame(
-                            surface_dirty, true, is_dxgi_slot_externally_free, allow_shared_static)) {
+                            surface_dirty, true, is_dxgi_slot_externally_free, allow_shared_static, &got_new_wgc_frame)) {
                         if (!first_frame_snapshot_submitted && nv12->tex) {
                             (void)surface.submit_first_frame_nv12_snapshot(nv12->tex);
                             first_frame_snapshot_submitted = true;
@@ -1249,14 +1370,14 @@ private:
                                     if (dst_ptr && max_len >= frame_bytes) {
                                         if (using_cpu_nv12) {
                                             read_ok = surface.update_and_readback_cpu_nv12_pipelined(
-                                                surface_dirty, true, dst_ptr, frame_bytes);
+                                                surface_dirty, true, dst_ptr, frame_bytes, &got_new_wgc_frame);
                                             if (read_ok && !res.first_frame) {
                                                 res.first_frame = WgcRegionSurface::make_thumbnail_from_nv12(
                                                     dst_ptr, w, h);
                                             }
                                         } else {
                                             read_ok = surface.update_and_readback_cpu_bgra_pipelined(
-                                                surface_dirty, true, dst_ptr, w * 4u);
+                                                surface_dirty, true, dst_ptr, w * 4u, &got_new_wgc_frame);
                                             if (read_ok && !res.first_frame) {
                                                 res.first_frame = WgcRegionSurface::make_thumbnail_from_bgra(
                                                     dst_ptr, w, h, w * 4u);
@@ -1274,7 +1395,7 @@ private:
                                     }
                                 }
                             }
-                        } else if (surface.drain_monitors_discard_if_direct()) {
+                        } else if (surface.drain_monitors_discard_if_direct(&got_new_wgc_frame)) {
                             surface_dirty = true;
                         }
                     } else if (last_cpu_buf) {
@@ -1282,9 +1403,9 @@ private:
                         // any changed frame to the alternate staging slot (0 ms Map() stall), while emitting
                         // `last_cpu_buf` with the new timestamp.
                         if (using_cpu_nv12) {
-                            (void)surface.update_and_prime_cpu_nv12(surface_dirty, true);
+                            (void)surface.update_and_prime_cpu_nv12(surface_dirty, true, &got_new_wgc_frame);
                         } else {
-                            (void)surface.update_and_prime_cpu_bgra(surface_dirty, true);
+                            (void)surface.update_and_prime_cpu_bgra(surface_dirty, true, &got_new_wgc_frame);
                         }
                         if (auto pooled_sample = acquire_cpu_sample()) {
                             pooled_sample->AddBuffer(last_cpu_buf.get());
@@ -1294,7 +1415,10 @@ private:
                         }
                     } else {
                         // Fallback if pre-priming before `t0` did not succeed: read frame 0 synchronously once.
-                        if (surface.update_from_monitors()) surface_dirty = true;
+                        if (surface.update_from_monitors()) {
+                            got_new_wgc_frame = true;
+                            surface_dirty = true;
+                        }
                         if (auto pooled_buf = acquire_cpu_buf()) {
                             BYTE* dst_ptr = nullptr;
                             DWORD max_len = 0;
@@ -1346,8 +1470,13 @@ private:
                 }
             }
 
+            if (surface.single_monitor_full_cover()) {
+                (void)phase_guard.observe(now_ns, surface.latest_frame_arrived_ns(), got_new_wgc_frame);
+            }
+
             next_slot = slot + 1ull;
-            const auto next_deadline = t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)};
+            const auto next_deadline = t0 + std::chrono::nanoseconds{
+                frame_index_to_ns(next_slot, fps) + phase_guard.wake_offset_ns()};
             pacer.wait_until(next_deadline, stop_requested_);
         }
 
@@ -1520,6 +1649,8 @@ private:
         res.height = h;
 
         const uint32_t fps = cfg.fps;
+        const RecordingPowerThrottleGuard power_guard;
+        const MmcssThreadGuard capture_mmcss{L"Capture"};
         const wgc_detail::RoScope ro{RO_INIT_MULTITHREADED};
         if (!ro.ok()) {
             res.error = "WinRT initialization failed for GIF recording";
@@ -1595,8 +1726,21 @@ private:
             return res;
         }
         surface.wait_initial_frames(stop_requested_, 600u);
+        const auto initial_frame_time = std::chrono::steady_clock::now();
         if (!stop_requested_.load(std::memory_order_acquire)) {
             (void)surface.prime_cpu_bgra(true, std::nullopt);
+        }
+
+        HighResFramePacer pacer;
+        WgcPhaseGuard phase_guard;
+        phase_guard.configure(fps, surface.primary_monitor_refresh_hz());
+        if (const int64_t init_delay_ns = phase_guard.initial_phase_delay_ns();
+            init_delay_ns > 0ll && !stop_requested_.load(std::memory_order_acquire)) {
+            const int64_t arrive_ns = surface.latest_frame_arrived_ns();
+            const auto anchor = (arrive_ns > 0ll)
+                ? std::chrono::steady_clock::time_point{std::chrono::nanoseconds{arrive_ns}}
+                : initial_frame_time;
+            pacer.wait_until(anchor + std::chrono::nanoseconds{init_delay_ns}, stop_requested_);
         }
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -1795,7 +1939,6 @@ private:
             }
         });
 
-        HighResFramePacer pacer;
         uint64_t next_slot = 0;
         bool has_pending_job = false;
         GifEncodeJob pending_job;
@@ -1838,10 +1981,12 @@ private:
 
         while (!stop_requested_.load(std::memory_order_acquire)) {
             const auto cap_time = std::chrono::steady_clock::now();
+            const int64_t cap_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(cap_time.time_since_epoch()).count();
             const int64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(cap_time - t0).count();
-            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns, fps);
+            const uint64_t slot = resolve_next_frame_slot(next_slot, elapsed_ns - phase_guard.wake_offset_ns(), fps);
 
-            if (surface.update_from_monitors_with_dirty(accum_src_dirty, accum_full_dirty)) {
+            const bool got_new_wgc_frame = surface.update_from_monitors_with_dirty(accum_src_dirty, accum_full_dirty);
+            if (got_new_wgc_frame) {
                 surface_dirty = true;
             }
 
@@ -1941,8 +2086,14 @@ private:
             // Static screen (`!surface_dirty && !surface.has_pending_cpu_bgra()`):
             // Keep extending `pending_job`'s duration with zero GPU readback, zero quantization, and zero dithering.
 
+            if (surface.single_monitor_full_cover()) {
+                (void)phase_guard.observe(cap_ns, surface.latest_frame_arrived_ns(), got_new_wgc_frame);
+            }
+
             next_slot = slot + 1ull;
-            pacer.wait_until(t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps)}, stop_requested_);
+            pacer.wait_until(
+                t0 + std::chrono::nanoseconds{frame_index_to_ns(next_slot, fps) + phase_guard.wake_offset_ns()},
+                stop_requested_);
         }
 
         const auto end_time = std::chrono::steady_clock::now();

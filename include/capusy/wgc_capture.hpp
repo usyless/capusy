@@ -668,9 +668,7 @@ public:
             return false;
         }
 
-        // On Win11 24H2+, throttle redundant DWM frame-pool copies on high-Hz monitors up to 120 FPS.
-        const int64_t min_interval_100ns = wgc_min_update_interval_100ns(target_fps);
-
+        uint32_t max_mon_hz = 0u;
         for (const WgcMonitorRect& m : all_monitors) {
             if (!m.hmon) continue;
             const RECT isect{
@@ -681,6 +679,11 @@ public:
             };
             if (isect.right <= isect.left || isect.bottom <= isect.top) continue;
 
+            const uint32_t mon_hz = query_monitor_refresh_hz(m.hmon);
+            // On Win11 24H2+, throttle redundant DWM frame-pool copies only when this monitor has a clean
+            // integer skip factor >= 2 above 2x target_fps (with a +/- 0.5 vblank jitter margin).
+            const int64_t min_interval_100ns = wgc_min_update_interval_100ns(target_fps, mon_hz);
+
             auto st = std::make_unique<MonitorStream>();
             st->src_x = static_cast<UINT>(isect.left - m.rect.left);
             st->src_y = static_cast<UINT>(isect.top - m.rect.top);
@@ -688,10 +691,12 @@ public:
             st->dst_y = static_cast<UINT>(isect.top - region_.top);
             st->copy_w = static_cast<UINT>(isect.right - isect.left);
             st->copy_h = static_cast<UINT>(isect.bottom - isect.top);
+            st->refresh_hz = mon_hz;
 
             if (st->session.start(dev_.winrt_dev.get(), m.hmon, include_cursor, 2, min_interval_100ns,
                                   ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized,
                                   report_dirty_regions)) {
+                max_mon_hz = std::max(max_mon_hz, mon_hz);
                 streams_.push_back(std::move(st));
             }
         }
@@ -701,12 +706,14 @@ public:
             shutdown();
             return false;
         }
+        primary_monitor_refresh_hz_ = (streams_.size() == 1u) ? streams_[0]->refresh_hz : max_mon_hz;
         single_monitor_full_cover_ = (streams_.size() == 1u &&
                                       streams_[0]->dst_x == 0u &&
                                       streams_[0]->dst_y == 0u &&
                                       streams_[0]->copy_w == src_w_ &&
                                       streams_[0]->copy_h == src_h_);
         direct_nv12_disabled_ = false;
+        src_tex_valid_ = false;
 
         // Allocate the composite `src_tex_` eagerly only when multi-monitor compositing or dirty-rect
         // accumulation requires it; single-monitor direct NV12 / direct BGRA recordings keep it unallocated
@@ -724,8 +731,10 @@ public:
         for (const auto& st : streams_) st->session.stop();
         streams_.clear();
         dirty_scratch_.clear();
+        primary_monitor_refresh_hz_ = 0u;
         single_monitor_full_cover_ = false;
         direct_nv12_disabled_ = false;
+        src_tex_valid_ = false;
         first_frame_nv12_staging_.reset();
         nv12_pool_.clear();
         nv12_cursor_ = 0;
@@ -766,6 +775,14 @@ public:
         return std::ranges::any_of(streams_, [](const auto& st) noexcept { return st && st->has_first_frame; });
     }
     [[nodiscard]] bool single_monitor_full_cover() const noexcept { return single_monitor_full_cover_; }
+    [[nodiscard]] uint32_t primary_monitor_refresh_hz() const noexcept { return primary_monitor_refresh_hz_; }
+    [[nodiscard]] int64_t latest_frame_arrived_ns() const noexcept {
+        int64_t latest = 0;
+        for (const auto& st : streams_) {
+            if (st) latest = std::max(latest, st->session.last_frame_arrived_ns());
+        }
+        return latest;
+    }
     [[nodiscard]] bool has_pending_cpu_nv12() const noexcept { return pending_nv12_slot_.has_value(); }
     [[nodiscard]] bool has_pending_cpu_bgra() const noexcept { return pending_bgra_slot_.has_value(); }
     [[nodiscard]] bool has_pending_first_frame_snapshot() const noexcept { return first_frame_nv12_staging_ != nullptr; }
@@ -832,16 +849,23 @@ public:
 
     /// Drains queued WGC frames without allocating or copying into `src_tex_` (used when the encoder queue
     /// is full during single-monitor direct recording so DWM stays unblocked without allocating `src_tex_`).
-    [[nodiscard]] bool drain_monitors_discard_if_direct() noexcept {
-        if (single_monitor_full_cover_ && !src_tex_ && streams_.size() == 1u) {
+    /// Returns true ONLY when `src_tex_` itself was updated with new pixels; sets `*out_got_new_frame` when
+    /// any monitor delivered a WGC frame (even if discarded in direct mode).
+    [[nodiscard]] bool drain_monitors_discard_if_direct(bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
+        if (single_monitor_full_cover_ && streams_.size() == 1u && (!src_tex_ || !src_tex_valid_)) {
             MonitorStream& st = *streams_[0];
             const bool got = st.session.consume_latest_frame([](ID3D11Texture2D*, ABI::Windows::Graphics::SizeInt32) noexcept {});
             if (st.session.pool_generation() != direct_in_view_pool_gen_) {
                 clear_direct_in_views();
             }
-            return got;
+            if (out_got_new_frame) *out_got_new_frame = got;
+            // Frame was discarded without populating `src_tex_`; do not mark `src_tex_` dirty.
+            return false;
         }
-        return update_from_monitors();
+        const bool updated = update_from_monitors();
+        if (out_got_new_frame) *out_got_new_frame = updated;
+        return updated;
     }
 
     /// Drains newly arrived monitor frames using Win11 24H2+ WGC dirty rects when available,
@@ -893,6 +917,7 @@ public:
                             }
                         }
                         if (!stream_changed) return;
+                        src_tex_valid_ = true;
                         if (!overflow) {
                             for (size_t i = 0; i < clipped_count; ++i) {
                                 const RectI& mr = clipped_rects[i];
@@ -923,6 +948,7 @@ public:
                     st->has_first_frame = true;
                     full_dirty = true;
                     stream_changed = true;
+                    src_tex_valid_ = true;
                     wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
                                                  st->dst_x, st->dst_y, tex, content_sz,
                                                  st->src_x, st->src_y, st->copy_w, st->copy_h);
@@ -1033,27 +1059,37 @@ public:
     template <typename ExternalFreeFn>
     [[nodiscard]] std::optional<Nv12FrameRef> update_and_render_nv12_frame(
         bool& surface_dirty, bool allow_direct, ExternalFreeFn&& ext_free,
-        bool allow_shared_static = true) {
+        bool allow_shared_static = true, bool* out_got_new_frame = nullptr) {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (allow_direct && !direct_nv12_disabled_ && single_monitor_full_cover_ &&
             streams_.size() == 1u && vp_nv12_ && video_ctx_ && !nv12_pool_.empty()) {
             std::optional<Nv12FrameRef> direct_res;
+            bool pool_exhausted = false;
             MonitorStream& st = *streams_[0];
             (void)st.session.consume_latest_frame([&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
-                if (const auto slot_idx = acquire_free_nv12_slot(ext_free)) {
-                    Nv12Slot& slot = nv12_pool_[*slot_idx];
-                    if (direct_nv12_blt_to_slot(tex, content_sz, st, slot)) {
-                        if (dev_.ctx) dev_.ctx->Flush();
-                        last_nv12_idx_ = *slot_idx;
-                        direct_res = Nv12FrameRef{.tex = slot.tex.get(), .slot_idx = *slot_idx, .reused_static = false};
-                        surface_dirty = false;
-                        return;
-                    }
+                if (out_got_new_frame) *out_got_new_frame = true;
+                const auto slot_idx = acquire_free_nv12_slot(ext_free);
+                if (!slot_idx) {
+                    // All 24 NV12 pool slots are currently in flight inside the encoder; drop cleanly
+                    // without lazily allocating `src_tex_` for a wasted copy.
+                    pool_exhausted = true;
+                    return;
+                }
+                Nv12Slot& slot = nv12_pool_[*slot_idx];
+                if (direct_nv12_blt_to_slot(tex, content_sz, st, slot)) {
+                    if (dev_.ctx) dev_.ctx->Flush();
+                    last_nv12_idx_ = *slot_idx;
+                    direct_res = Nv12FrameRef{.tex = slot.tex.get(), .slot_idx = *slot_idx, .reused_static = false};
+                    src_tex_valid_ = false;
+                    surface_dirty = false;
+                    return;
                 }
                 // Fallback: preserve the newly arrived WGC frame in `src_tex_` for standard rendering.
                 if (ensure_src_tex()) {
                     wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
                                                  st.dst_x, st.dst_y, tex, content_sz,
                                                  st.src_x, st.src_y, st.copy_w, st.copy_h);
+                    src_tex_valid_ = true;
                     surface_dirty = true;
                 }
             });
@@ -1061,11 +1097,16 @@ public:
                 clear_direct_in_views();
             }
             if (direct_res) return direct_res;
+            if (pool_exhausted) return std::nullopt;
         } else if (update_from_monitors()) {
+            if (out_got_new_frame) *out_got_new_frame = true;
             surface_dirty = true;
         }
 
-        const auto rendered = render_nv12_frame(surface_dirty, ext_free, allow_shared_static);
+        // Never lazily allocate/render an unpopulated or stale `src_tex_` when a valid previous NV12
+        // frame already exists (e.g. after a direct-mode queue_full discard).
+        const bool can_render_from_src = surface_dirty && (src_tex_valid_ || !last_nv12_idx_.has_value());
+        const auto rendered = render_nv12_frame(can_render_from_src, ext_free, allow_shared_static);
         if (rendered) surface_dirty = false;
         return rendered;
     }
@@ -1149,10 +1190,12 @@ public:
     }
 
     /// Drains monitors and asynchronously primes a staging NV12 slot (bypassing `src_tex_` on single-monitor).
-    bool update_and_prime_cpu_nv12(bool& surface_dirty, bool allow_direct) noexcept {
+    bool update_and_prime_cpu_nv12(bool& surface_dirty, bool allow_direct,
+                                   bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (pending_nv12_slot_.has_value()) return true;
         const uint8_t write_slot = next_nv12_write_slot_;
-        if (!update_and_submit_cpu_nv12(write_slot, surface_dirty, allow_direct)) return false;
+        if (!update_and_submit_cpu_nv12(write_slot, surface_dirty, allow_direct, out_got_new_frame)) return false;
         pending_nv12_slot_ = write_slot;
         next_nv12_write_slot_ = static_cast<uint8_t>(write_slot ^ 1u);
         return true;
@@ -1162,12 +1205,14 @@ public:
     /// submits the new frame's GPU conversion + DMA into the alternate staging slot BEFORE mapping the
     /// already-pending staging slot, overlapping frame N's GPU/DMA work with frame N-1's CPU copy/encode.
     bool update_and_readback_cpu_nv12_pipelined(bool& surface_dirty, bool allow_direct,
-                                                uint8_t* dst, size_t dst_size) noexcept {
+                                                uint8_t* dst, size_t dst_size,
+                                                bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (!pending_nv12_slot_.has_value()) return false;
         const uint8_t read_slot = *pending_nv12_slot_;
         const auto write_slot = static_cast<uint8_t>(read_slot ^ 1u);
 
-        if (update_and_submit_cpu_nv12(write_slot, surface_dirty, allow_direct)) {
+        if (update_and_submit_cpu_nv12(write_slot, surface_dirty, allow_direct, out_got_new_frame)) {
             pending_nv12_slot_ = write_slot;
         } else {
             pending_nv12_slot_.reset();
@@ -1431,10 +1476,12 @@ public:
     }
 
     /// Drains monitors and asynchronously primes a BGRA staging slot (bypassing `src_tex_` on unscaled single-monitor).
-    bool update_and_prime_cpu_bgra(bool& surface_dirty, bool allow_direct) noexcept {
+    bool update_and_prime_cpu_bgra(bool& surface_dirty, bool allow_direct,
+                                   bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (pending_bgra_slot_.has_value()) return true;
         const uint8_t write_slot = next_bgra_write_slot_;
-        if (!update_and_submit_cpu_bgra(write_slot, surface_dirty, allow_direct)) return false;
+        if (!update_and_submit_cpu_bgra(write_slot, surface_dirty, allow_direct, out_got_new_frame)) return false;
         staging_bgra_meta_[write_slot] = PendingBgraMeta{.full_dirty = true, .dirty_rect = std::nullopt, .partial_staging = false};
         pending_bgra_slot_ = write_slot;
         next_bgra_write_slot_ = static_cast<uint8_t>(write_slot ^ 1u);
@@ -1443,12 +1490,14 @@ public:
 
     /// Ping-pong double-buffered BGRA readback with fused monitor drain (for `CpuRgb32` mode).
     bool update_and_readback_cpu_bgra_pipelined(bool& surface_dirty, bool allow_direct,
-                                                uint8_t* dst, uint32_t dst_stride) noexcept {
+                                                uint8_t* dst, uint32_t dst_stride,
+                                                bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (!pending_bgra_slot_.has_value()) return false;
         const uint8_t read_slot = *pending_bgra_slot_;
         const auto write_slot = static_cast<uint8_t>(read_slot ^ 1u);
 
-        if (update_and_submit_cpu_bgra(write_slot, surface_dirty, allow_direct)) {
+        if (update_and_submit_cpu_bgra(write_slot, surface_dirty, allow_direct, out_got_new_frame)) {
             staging_bgra_meta_[write_slot] = PendingBgraMeta{.full_dirty = true, .dirty_rect = std::nullopt, .partial_staging = false};
             pending_bgra_slot_ = write_slot;
         } else {
@@ -1509,8 +1558,20 @@ private:
         UINT dst_y = 0;
         UINT copy_w = 0;
         UINT copy_h = 0;
+        uint32_t refresh_hz = 0;
         bool has_first_frame = false;
     };
+
+    [[nodiscard]] static uint32_t query_monitor_refresh_hz(HMONITOR hmon) noexcept {
+        if (!hmon) return 0u;
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hmon, &mi)) return 0u;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) return 0u;
+        return (dm.dmDisplayFrequency >= 20u && dm.dmDisplayFrequency <= 1000u) ? dm.dmDisplayFrequency : 0u;
+    }
 
     struct Nv12Slot {
         wil::com_ptr<ID3D11Texture2D> tex;
@@ -1637,6 +1698,7 @@ private:
             wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
                                          st.dst_x, st.dst_y, tex, content_sz,
                                          st.src_x, st.src_y, st.copy_w, st.copy_h);
+            src_tex_valid_ = true;
         });
     }
 
@@ -1870,7 +1932,9 @@ private:
         return true;
     }
 
-    bool update_and_submit_cpu_nv12(uint8_t slot_idx, bool& surface_dirty, bool allow_direct) noexcept {
+    bool update_and_submit_cpu_nv12(uint8_t slot_idx, bool& surface_dirty, bool allow_direct,
+                                    bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (slot_idx >= staging_nv12_tex_.size() || !staging_nv12_tex_[slot_idx]) return false;
 
         if (allow_direct && !direct_nv12_disabled_ && single_monitor_full_cover_ &&
@@ -1878,9 +1942,11 @@ private:
             bool direct_submitted = false;
             MonitorStream& st = *streams_[0];
             (void)st.session.consume_latest_frame([&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
+                if (out_got_new_frame) *out_got_new_frame = true;
                 if (direct_nv12_blt_to_cpu_target(tex, content_sz, st)) {
                     dev_.ctx->CopyResource(staging_nv12_tex_[slot_idx].get(), cpu_nv12_tex_.get());
                     dev_.ctx->Flush();
+                    src_tex_valid_ = false;
                     surface_dirty = false;
                     direct_submitted = true;
                     return;
@@ -1889,6 +1955,7 @@ private:
                     wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
                                                  st.dst_x, st.dst_y, tex, content_sz,
                                                  st.src_x, st.src_y, st.copy_w, st.copy_h);
+                    src_tex_valid_ = true;
                     surface_dirty = true;
                 }
             });
@@ -1897,10 +1964,11 @@ private:
             }
             if (direct_submitted) return true;
         } else if (update_from_monitors()) {
+            if (out_got_new_frame) *out_got_new_frame = true;
             surface_dirty = true;
         }
 
-        if (!surface_dirty) return false;
+        if (!surface_dirty || !src_tex_valid_) return false;
         if (!submit_cpu_nv12_from_src(slot_idx)) return false;
         surface_dirty = false;
         return true;
@@ -1987,13 +2055,16 @@ private:
         return true;
     }
 
-    bool update_and_submit_cpu_bgra(uint8_t slot_idx, bool& surface_dirty, bool allow_direct) noexcept {
+    bool update_and_submit_cpu_bgra(uint8_t slot_idx, bool& surface_dirty, bool allow_direct,
+                                    bool* out_got_new_frame = nullptr) noexcept {
+        if (out_got_new_frame) *out_got_new_frame = false;
         if (slot_idx >= staging_tex_.size() || !staging_tex_[slot_idx]) return false;
 
         if (allow_direct && !scaled_ && single_monitor_full_cover_ && streams_.size() == 1u) {
             bool direct_submitted = false;
             MonitorStream& st = *streams_[0];
             (void)st.session.consume_latest_frame([&](ID3D11Texture2D* tex, ABI::Windows::Graphics::SizeInt32 content_sz) noexcept {
+                if (out_got_new_frame) *out_got_new_frame = true;
                 D3D11_TEXTURE2D_DESC td{};
                 tex->GetDesc(&td);
                 const UINT avail_w = (content_sz.Width > 0) ? std::min<UINT>(td.Width, static_cast<UINT>(content_sz.Width)) : td.Width;
@@ -2009,6 +2080,7 @@ private:
                     };
                     dev_.ctx->CopySubresourceRegion(staging_tex_[slot_idx].get(), 0, 0, 0, 0, tex, 0, &box);
                     dev_.ctx->Flush();
+                    src_tex_valid_ = false;
                     surface_dirty = false;
                     direct_submitted = true;
                     return;
@@ -2017,15 +2089,17 @@ private:
                     wgc_detail::gpu_copy_clamped(dev_.ctx.get(), src_tex_.get(), src_w_, src_h_,
                                                  st.dst_x, st.dst_y, tex, content_sz,
                                                  st.src_x, st.src_y, st.copy_w, st.copy_h);
+                    src_tex_valid_ = true;
                     surface_dirty = true;
                 }
             });
             if (direct_submitted) return true;
         } else if (update_from_monitors()) {
+            if (out_got_new_frame) *out_got_new_frame = true;
             surface_dirty = true;
         }
 
-        if (!surface_dirty) return false;
+        if (!surface_dirty || !src_tex_valid_) return false;
         if (!submit_cpu_bgra_from_src(slot_idx)) return false;
         surface_dirty = false;
         return true;
@@ -2226,6 +2300,8 @@ private:
     bool staging_uses_cpu_scale_ = false;
     bool single_monitor_full_cover_ = false;
     bool direct_nv12_disabled_ = false;
+    bool src_tex_valid_ = false;
+    uint32_t primary_monitor_refresh_hz_ = 0u;
 
     wgc_detail::WgcDevice dev_;
     wil::com_ptr<ID3D11Texture2D> src_tex_;

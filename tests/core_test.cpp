@@ -692,15 +692,90 @@ static void test_recording_logic() {
     CHECK(frame_index_to_ns(120, 120) == 1'000'000'000);
     CHECK(resolve_next_frame_slot(5, 83'333'333, 60) == 5u);
     CHECK(resolve_next_frame_slot(5, 100'000'000, 60) == 5u);  // <= 1 frame late keeps exact CFR slot
-    CHECK(resolve_next_frame_slot(5, 130'000'000, 60) == 7u);  // > 1 frame stall catches up for A/V sync
+    CHECK(resolve_next_frame_slot(5, 101'000'000, 60) == 6u);  // > 1 frame late advances cleanly without 2-frame sawtooth
+    CHECK(resolve_next_frame_slot(5, 130'000'000, 60) == 7u);  // multi-frame stall catches up for A/V sync
 
-    // WGC MinUpdateInterval throttling up to 120 FPS (2x Nyquist headroom)
-    CHECK(wgc_min_update_interval_100ns(0) == 0);
-    CHECK(wgc_min_update_interval_100ns(30) == 10'000'000ll / 60ll);
-    CHECK(wgc_min_update_interval_100ns(60) == 10'000'000ll / 120ll);
-    CHECK(wgc_min_update_interval_100ns(120) == 10'000'000ll / 240ll);
-    CHECK(wgc_min_update_interval_100ns(144) == 0);
-    CHECK(wgc_min_update_interval_100ns(240) == 0);
+    // Jitter-safe WGC MinUpdateInterval throttling (only when integer skip factor k >= 2 above 2x Nyquist)
+    CHECK(wgc_min_update_interval_100ns(0, 240) == 0);
+    CHECK(wgc_min_update_interval_100ns(60, 0) == 0);   // unknown Hz stays unthrottled
+    CHECK(wgc_min_update_interval_100ns(30, 60) == 0);  // 2x exact: never risk DWM drops
+    CHECK(wgc_min_update_interval_100ns(30, 75) == 0);  // avoids dropping 75 Hz -> 37.5 Hz
+    CHECK(wgc_min_update_interval_100ns(60, 120) == 0); // 2x exact: never risk DWM drops
+    CHECK(wgc_min_update_interval_100ns(60, 144) == 0); // avoids dropping 144 Hz -> 72 Hz
+    CHECK(wgc_min_update_interval_100ns(60, 165) == 0); // avoids dropping 165 Hz -> 82.5 Hz
+    CHECK(wgc_min_update_interval_100ns(120, 240) == 0);
+    CHECK(wgc_min_update_interval_100ns(144, 360) == 0);
+    CHECK(wgc_min_update_interval_100ns(240, 480) == 0);
+    // Clean integer skip factors with +/- 0.5 monitor-vblank jitter margin
+    CHECK(wgc_min_update_interval_100ns(30, 120) == 125'000ll); // k=2 -> 12.50 ms midpoint (delivers 60 Hz)
+    CHECK(wgc_min_update_interval_100ns(30, 144) == 104'166ll); // k=2 -> 10.42 ms midpoint (delivers 72 Hz)
+    CHECK(wgc_min_update_interval_100ns(60, 240) == 62'500ll);  // k=2 -> 6.25 ms midpoint (delivers 120 Hz)
+    CHECK(wgc_min_update_interval_100ns(30, 240) == 145'833ll); // k=4 -> 14.58 ms midpoint (delivers 60 Hz)
+    CHECK(wgc_min_update_interval_100ns(60, 360) == 69'444ll);  // k=3 -> 6.94 ms midpoint (delivers 120 Hz)
+
+    // Effective WGC delivery period after throttling
+    CHECK(wgc_delivery_period_ns(60, 60) == 16'666'666ll);
+    CHECK(wgc_delivery_period_ns(60, 144) == 6'944'444ll);
+    CHECK(wgc_delivery_period_ns(60, 240) == 8'333'333ll); // 240 Hz throttled k=2 -> 120 Hz delivery
+
+    // WgcPhaseGuard: initial mid-vblank centering, boundary escape, bounded toggle, and static/non-integer immunity
+    {
+        WgcPhaseGuard pg60;
+        pg60.configure(60, 60);
+        CHECK(pg60.initial_phase_delay_ns() == 8'333'333ll);
+        CHECK(pg60.wake_offset_ns() == 0ll);
+
+        // Centered ticks (age ~8.3 ms) never flip
+        for (int i = 0; i < 20; ++i) {
+            const int64_t arrive = static_cast<int64_t>(i + 1) * 16'666'667ll;
+            CHECK(!pg60.observe(arrive + 8'333'333ll, arrive, true));
+        }
+        CHECK(pg60.wake_offset_ns() == 0ll);
+
+        // Static screen (age >> 1 delivery period) never flips
+        for (int i = 0; i < 10; ++i) {
+            CHECK(!pg60.observe(1'000'000'000ll + (static_cast<int64_t>(i) * 16'666'667ll), 100'000'000ll, false));
+        }
+        CHECK(pg60.wake_offset_ns() == 0ll);
+
+        // Active boundary jitter (alternating early hit at +0.2 ms and late miss at +16.8 ms) escapes on tick 4
+        const int64_t base = 2'000'000'000ll;
+        CHECK(!pg60.observe(base + 200'000ll, base, true));
+        CHECK(!pg60.observe(base + 16'800'000ll, base, false));
+        CHECK(!pg60.observe(base + 33'533'334ll, base + 33'333'334ll, true));
+        CHECK(pg60.observe(base + 50'200'000ll, base + 33'333'334ll, false));
+        CHECK(pg60.wake_offset_ns() == 8'333'333ll);
+
+        // Cooldown suppresses immediate re-flip, then a second boundary encounter toggles back to 0 (bounded)
+        for (int i = 0; i < 16; ++i) {
+            const int64_t a = base + (static_cast<int64_t>(i + 4) * 16'666'667ll);
+            CHECK(!pg60.observe(a + 100'000ll, a, true));
+        }
+        CHECK(pg60.wake_offset_ns() == 8'333'333ll);
+        for (int i = 0; i < 3; ++i) {
+            const int64_t a = base + (static_cast<int64_t>(i + 25) * 16'666'667ll);
+            CHECK(!pg60.observe(a + 100'000ll, a, true));
+        }
+        CHECK(pg60.observe(base + (28ll * 16'666'667ll) + 100'000ll, base + (28ll * 16'666'667ll), true));
+        CHECK(pg60.wake_offset_ns() == 0ll);
+
+        // High-Hz integer divisor (120 Hz @ 60 FPS -> half monitor period = 4.17 ms, NOT 8.33 ms)
+        WgcPhaseGuard pg120;
+        pg120.configure(60, 120);
+        CHECK(pg120.initial_phase_delay_ns() == 4'166'666ll);
+
+        // Non-integer 144 Hz @ 60 FPS cycles phase every 5 frames and never triggers spurious flips
+        WgcPhaseGuard pg144;
+        pg144.configure(60, 144);
+        constexpr int64_t p144 = 6'944'444ll;
+        constexpr int64_t p60 = 16'666'667ll;
+        for (int i = 1; i <= 120; ++i) {
+            const int64_t wake = static_cast<int64_t>(i) * p60;
+            const int64_t last_vblank = (wake / p144) * p144;
+            CHECK(!pg144.observe(wake, last_vblank, true));
+        }
+        CHECK(pg144.wake_offset_ns() == 0ll);
+    }
 
     // Dirty rect union, scaling projection, and GIF sub-rect crop selection
     std::optional<RectI> dirty_acc;
